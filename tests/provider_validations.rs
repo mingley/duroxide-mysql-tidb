@@ -211,6 +211,14 @@ isolated_validation!(
     pv::test_worker_peek_lock_semantics
 );
 isolated_validation!(worker_ack_atomicity, pv::test_worker_ack_atomicity);
+isolated_validation!(
+    ack_work_item_duplicate_rejected,
+    pv::test_ack_work_item_duplicate_rejected
+);
+isolated_validation!(
+    worker_deferred_item_does_not_starve_ready_work,
+    pv::test_worker_deferred_item_does_not_starve_ready_work
+);
 isolated_validation!(timer_delayed_visibility, pv::test_timer_delayed_visibility);
 isolated_validation!(lost_lock_token_handling, pv::test_lost_lock_token_handling);
 isolated_validation!(

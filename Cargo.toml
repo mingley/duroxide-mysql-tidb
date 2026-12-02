@@ -34,7 +34,7 @@ replay-version-test = ["duroxide/replay-version-test"]
 
 [dependencies]
 async-trait = "0.1"
-duroxide = { version = "0.1.32", default-features = false }
+duroxide = { version = "0.2.1", default-features = false }
 rand = "0.9"
 semver = "1.0"
 serde = { version = "1.0", features = ["derive"] }
@@ -47,7 +47,7 @@ uuid = { version = "1.11", features = ["v4", "v7"] }
 
 [dev-dependencies]
 anyhow = "1.0"
-duroxide = { version = "0.1.32", default-features = false, features = ["provider-test", "test-hooks"] }
+duroxide = { version = "0.2.1", default-features = false, features = ["provider-test", "test-hooks"] }
 futures = "0.3"
 tokio = { version = "1.40", features = ["full"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

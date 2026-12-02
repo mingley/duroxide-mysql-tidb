@@ -1589,7 +1589,7 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
                    AND (q.lock_token IS NULL OR q.locked_until <= ?) \
                    AND (q.session_id IS NULL OR s.worker_id = ? OR s.session_id IS NULL) \
                    AND ({tag_clause}) \
-                 ORDER BY q.id ASC \
+                 ORDER BY q.visible_at ASC, q.id ASC \
                  LIMIT ?",
                 self.tables.worker_queue, self.tables.sessions
             );
@@ -1614,7 +1614,7 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
                    AND (q.lock_token IS NULL OR q.locked_until <= ?) \
                    AND q.session_id IS NULL \
                    AND ({tag_clause}) \
-                 ORDER BY q.id ASC \
+                 ORDER BY q.visible_at ASC, q.id ASC \
                  LIMIT ?",
                 self.tables.worker_queue
             );

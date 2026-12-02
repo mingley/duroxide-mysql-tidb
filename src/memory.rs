@@ -1262,7 +1262,7 @@ impl Provider for MemoryProvider {
         let matched_id = state
             .worker_queue
             .iter()
-            .find(|(_, q)| {
+            .filter(|(_, q)| {
                 if q.visible_at > now_ms {
                     return false;
                 }
@@ -1281,6 +1281,7 @@ impl Provider for MemoryProvider {
                         .is_none_or(|s| s.locked_until <= now_ms || s.worker_id == cfg.owner_id),
                 }
             })
+            .min_by_key(|(id, q)| (q.visible_at, **id))
             .map(|(&id, _)| id);
 
         let Some(id) = matched_id else {

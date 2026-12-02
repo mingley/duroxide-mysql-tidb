@@ -2,7 +2,7 @@
 
 A **MySQL 8.0+** and **TiDB** storage provider for [Duroxide](https://github.com/microsoft/duroxide), the lightweight, embeddable durable execution runtime for Rust.
 
-Implements the complete [`Provider`](https://docs.rs/duroxide/latest/duroxide/providers/trait.Provider.html) and [`ProviderAdmin`](https://docs.rs/duroxide/latest/duroxide/providers/trait.ProviderAdmin.html) contracts over `sqlx` (`0.9`) and passes all **232** official Duroxide provider validation tests on both **MySQL 8.0** and **TiDB 8.5**.
+Implements the complete [`Provider`](https://docs.rs/duroxide/latest/duroxide/providers/trait.Provider.html) and [`ProviderAdmin`](https://docs.rs/duroxide/latest/duroxide/providers/trait.ProviderAdmin.html) contracts over `sqlx` (`0.9`) and passes all **234** official Duroxide 0.2.1 provider validation tests on both **MySQL 8.0** and **TiDB 8.5**.
 
 ## Design Highlights
 
@@ -21,6 +21,16 @@ Built from the ground up to work identically on standalone MySQL 8.0+ servers, M
 > **Distributed SQL / Replication Note:** Lease fencing and turn commits rely on single-primary ACID linearizability. When deploying on TiDB or replicated MySQL, use a standard raft-quorum / single-primary database rather than eventually consistent active-active last-writer-wins async replication.
 
 ## Installation
+
+For Duroxide 0.2.1, use the provider from this repository:
+
+```toml
+[dependencies]
+duroxide = "0.2.1"
+duroxide-mysql-tidb = { git = "https://github.com/mingley/duroxide-mysql-tidb", branch = "main" }
+```
+
+The published provider 0.1.2 uses Duroxide 0.1.32:
 
 ```toml
 [dependencies]
@@ -170,7 +180,7 @@ cargo test --doc --all-features
 cargo test --test memory_provider_validations --features memory
 ```
 
-To run the full **232-test** Duroxide provider validation suite plus runtime scenario tests against a live MySQL 8.0 or TiDB instance, set `DUROXIDE_MYSQL_TEST_URL` (and `DUROXIDE_MYSQL_REQUIRE_DB=1` to fail if unset):
+To run the full **234-test** Duroxide provider validation suite plus runtime scenario tests against a live MySQL 8.0 or TiDB instance, set `DUROXIDE_MYSQL_TEST_URL` (and `DUROXIDE_MYSQL_REQUIRE_DB=1` to fail if unset):
 
 ```bash
 # Against MySQL 8.0
