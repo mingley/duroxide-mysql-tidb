@@ -22,21 +22,13 @@ Built from the ground up to work identically on standalone MySQL 8.0+ servers, M
 
 ## Installation
 
-For Duroxide 0.2.1, use the provider from this repository:
-
 ```toml
 [dependencies]
 duroxide = "0.2.1"
-duroxide-mysql-tidb = { git = "https://github.com/mingley/duroxide-mysql-tidb", branch = "main" }
+duroxide-mysql-tidb = "0.2"
 ```
 
-The published provider 0.1.2 uses Duroxide 0.1.32:
-
-```toml
-[dependencies]
-duroxide = "0.1.32"
-duroxide-mysql-tidb = "0.1"
-```
+For Duroxide 0.1.32, use `duroxide-mysql-tidb = "0.1"` (0.1.2).
 
 ### Cargo Features
 
@@ -156,7 +148,7 @@ Enable the optional `memory` feature to use `MemoryProvider` — a zero-C, pure-
 
 ```toml
 [dev-dependencies]
-duroxide-mysql-tidb = { version = "0.1", default-features = false, features = ["memory"] }
+duroxide-mysql-tidb = { version = "0.2", default-features = false, features = ["memory"] }
 ```
 
 ```rust,no_run

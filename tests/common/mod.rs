@@ -52,6 +52,10 @@ pub async fn new_test_pool(url: &str) -> MySqlPool {
 }
 
 async fn clear_prefix_tables(pool: &MySqlPool, prefix: &str) {
+    let mut tx = pool
+        .begin()
+        .await
+        .expect("failed to begin test cleanup transaction");
     for suffix in [
         "instance_locks",
         "orchestrator_queue",
@@ -65,10 +69,13 @@ async fn clear_prefix_tables(pool: &MySqlPool, prefix: &str) {
     ] {
         let sql = format!("DELETE FROM `{prefix}{suffix}`");
         sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .expect("failed to clear test table");
     }
+    tx.commit()
+        .await
+        .expect("failed to commit test cleanup transaction");
 }
 
 async fn checkout_clean_prefix(pool: &MySqlPool) -> (String, Arc<MysqlProvider>) {

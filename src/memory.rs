@@ -1391,7 +1391,7 @@ impl Provider for MemoryProvider {
             && let Some(sess) = state.sessions.get_mut(&sid)
             && sess.locked_until > now_ms
         {
-            sess.last_activity_at = now_ms;
+            sess.last_activity_at = sess.last_activity_at.max(now_ms);
         }
 
         Ok(())
@@ -1431,7 +1431,7 @@ impl Provider for MemoryProvider {
             && let Some(sess) = state.sessions.get_mut(&sid)
             && sess.locked_until > now_ms
         {
-            sess.last_activity_at = now_ms;
+            sess.last_activity_at = sess.last_activity_at.max(now_ms);
         }
 
         Ok(())

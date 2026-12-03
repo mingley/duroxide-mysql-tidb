@@ -54,7 +54,7 @@ jobs:
           DUROXIDE_MYSQL_REQUIRE_DB: "1"
           DUROXIDE_MYSQL_TEST_URL: mysql://root:testpass@127.0.0.1:3306/duroxide_test
         run: |
-          mysql -h 127.0.0.1 -P 3306 -uroot -ptestpass -e "SET GLOBAL max_connections = 500;"
+          mysql -h 127.0.0.1 -P 3306 -uroot -ptestpass -e "SET GLOBAL max_connections = 500; SET GLOBAL innodb_flush_log_at_trx_commit = 2; SET GLOBAL sync_binlog = 0;"
           cargo test --all-features --test provider_validations --test runtime_scenarios -- --test-threads=6
 
       - name: Run TiDB conformance

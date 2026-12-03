@@ -5,9 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-03
 
-- Upgrade Duroxide to 0.2.1. Worker fetches prioritize eligible items by visibility time and then queue ID, including session-aware fetches. Existing worker indexes support this ordering.
+### Changed
+- Upgraded `duroxide` dependency from `0.1.32` to `0.2.1` and wired all 234 official Duroxide provider validation tests (`ack_work_item_duplicate_rejected`, `worker_deferred_item_does_not_starve_ready_work`).
+- Ordered eligible worker fetches by `(visible_at ASC, id ASC)` (including session-aware and tagged fetches) so deferred work items do not starve already-ready work once visible; existing worker queue indexes support this ordering.
+
+### Fixed
+- Sampled fresh timestamps after `worker_queue` commits in `ack_work_item` and `renew_work_item_lock` when piggyback-updating `sessions.last_activity_at`, enforced monotonicity with `GREATEST`, and retried transient conflicts instead of silently ignoring errors.
+- Batched integration-test table cleanup into a single transaction and reduced fsync contention in CI MySQL 8.0 conformance runs.
 
 ## [0.1.2] - 2026-11-24
 

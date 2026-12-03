@@ -912,7 +912,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
                     return Ok(None);
                 }
                 let update_sess_sql = format!(
-                    "UPDATE {} SET worker_id = ?, locked_until = ?, last_activity_at = ? WHERE session_id = ?",
+                    "UPDATE {} SET worker_id = ?, locked_until = ?, last_activity_at = GREATEST(last_activity_at, ?) WHERE session_id = ?",
                     self.tables.sessions
                 );
                 sqlx::query(sqlx::AssertSqlSafe(update_sess_sql.as_str()))
@@ -1022,6 +1022,41 @@ impl<P: PoolResolver> MysqlProvider<P> {
             .map_err(|e| sqlx_to_provider_error("fetch_work_item", e))?;
 
         Ok(Some((parsed, lock_token, attempt_count.max(1) as u32)))
+    }
+
+    /// Best-effort bump of `sessions.last_activity_at` after a session-bound worker ack or
+    /// lock renewal. Samples a fresh timestamp after the preceding `worker_queue` write so
+    /// slow commits cannot back-date activity, keeps updates monotonic with `GREATEST`, and
+    /// retries transient conflicts before logging a warning.
+    async fn touch_session_activity(&self, pool: &MySqlPool, session_id: &str) {
+        let sess_sql = format!(
+            "UPDATE {} SET last_activity_at = GREATEST(last_activity_at, ?) \
+             WHERE session_id = ? AND locked_until > ?",
+            self.tables.sessions
+        );
+        for attempt in 0..MAX_TX_RETRIES {
+            let activity_ms = now_millis();
+            match sqlx::query(sqlx::AssertSqlSafe(sess_sql.as_str()))
+                .bind(activity_ms)
+                .bind(session_id)
+                .bind(activity_ms)
+                .execute(pool)
+                .await
+            {
+                Ok(_) => return,
+                Err(e) if is_transient_conflict(&e) && attempt + 1 < MAX_TX_RETRIES => {
+                    tokio::time::sleep(Duration::from_millis(5 * (attempt as u64 + 1))).await;
+                }
+                Err(e) => {
+                    warn!(
+                        session_id = %session_id,
+                        error = %e,
+                        "Best-effort session last_activity_at update failed"
+                    );
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -1748,16 +1783,7 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         // Best-effort session activity timestamp update AFTER commit so we never invert
         // the `sessions -> worker_queue` transaction lock order.
         if let Some(sid) = session_id {
-            let sess_sql = format!(
-                "UPDATE {} SET last_activity_at = ? WHERE session_id = ? AND locked_until > ?",
-                self.tables.sessions
-            );
-            let _ = sqlx::query(sqlx::AssertSqlSafe(sess_sql.as_str()))
-                .bind(now_ms)
-                .bind(&sid)
-                .bind(now_ms)
-                .execute(&pool)
-                .await;
+            self.touch_session_activity(&pool, &sid).await;
         }
 
         Ok(())
@@ -1806,7 +1832,8 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
 
         let new_until = current_until.max(offset_millis(now_ms, extend_for));
         let upd_sql = format!(
-            "UPDATE {} SET locked_until = ? WHERE id = ? AND lock_token = ? AND locked_until > ?",
+            "UPDATE {} SET locked_until = GREATEST(locked_until, ?) \
+             WHERE id = ? AND lock_token = ? AND locked_until > ?",
             self.tables.worker_queue
         );
         let res = sqlx::query(sqlx::AssertSqlSafe(upd_sql.as_str()))
@@ -1826,16 +1853,7 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         }
 
         if let Some(sid) = session_id {
-            let sess_sql = format!(
-                "UPDATE {} SET last_activity_at = ? WHERE session_id = ? AND locked_until > ?",
-                self.tables.sessions
-            );
-            let _ = sqlx::query(sqlx::AssertSqlSafe(sess_sql.as_str()))
-                .bind(now_ms)
-                .bind(&sid)
-                .bind(now_ms)
-                .execute(&pool)
-                .await;
+            self.touch_session_activity(&pool, &sid).await;
         }
 
         Ok(())
