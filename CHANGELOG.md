@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- Batch history, worker and orchestration inserts within the acknowledgement transaction. Batches respect a row cap and the session packet limit. Cancelled activity IDs and execution-prune deletes use bounded parameter lists.
+- Apply KV clears and terminal merges in SQL. KV lookups, instance statistics, queue depths and system metrics each use one statement. Instance statistics return counts and byte totals without transferring KV values.
+- Resolve and lock orchestration leases in one query for acknowledgement, abandonment and renewal. Acknowledgement retries emit a debug event with the attempt and backoff.
+- Add `MysqlProvider::with_candidate_batch_size` for external pools and resolvers, `MysqlProvider::table_prefix`, and a runnable database-backed greeting example.
+
+### Fixed
+- Compare pinned version components lexicographically so large minor or patch numbers do not collide. Preserve Duroxide 0.2.1's first-range rule.
+- Roll back orchestration claims when the history query fails. Malformed stored events retain their separate corruption handling.
+- Propagate SQL row decoding errors from management and queue operations. Use the driver's vendor error numbers and unique-violation classification.
+
 ## [0.2.0] - 2026-12-03
 
 ### Changed

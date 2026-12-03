@@ -14,7 +14,7 @@ Built from the ground up to work identically on standalone MySQL 8.0+ servers, M
   - Monotonic 64-bit `BIGINT` sequence IDs (`(micros << 12) | seq`) preserve deterministic FIFO ordering without `AUTO_INCREMENT` coordination.
   - Binary UTF-8 collation (`utf8mb4_bin`) guarantees exact, case-sensitive matching for instance IDs, KV keys, session IDs, and tags across both MySQL and TiDB.
   - All composite primary keys and secondary indexes stay under InnoDB's 3072-byte prefix ceiling.
-- **Deadlock-free lease discipline** — every orchestration mutation acquires locks in a fixed order (`instance_locks` → `orchestrator_queue` → `instances`/`executions`/`history`/`kv_*` → `worker_queue`), and worker session mutations lock `sessions` before `worker_queue`.
+- **Lease lock ordering** — every orchestration mutation acquires locks in a fixed order (`instance_locks` → `orchestrator_queue` → `instances`/`executions`/`history`/`kv_*` → `worker_queue`), and worker session mutations lock `sessions` before `worker_queue`.
 - **Flexible schema lifecycle** — auto-migrates on startup by default (`CREATE TABLE IF NOT EXISTS`), or disables runtime DDL (`auto_migrate(false)`) when schemas are managed by external migration pipelines.
 - **Table prefixing** — isolate multiple applications or tenants inside a single MySQL/TiDB logical database via `MysqlProviderConfig::table_prefix("app1_")`.
 
@@ -35,12 +35,14 @@ For Duroxide 0.1.32, use `duroxide-mysql-tidb = "0.1"` (0.1.2).
 | Feature | Default | Description |
 |---|---|---|
 | `tls-rustls-ring` | Yes | Rustls TLS backend using `ring` |
-| `mysql-rsa` | Yes | MySQL `caching_sha2_password` RSA key exchange over plaintext local sockets |
+| `mysql-rsa` | Yes | RSA password exchange for full `caching_sha2_password` authentication over non-TLS connections |
 | `tls-rustls-aws-lc-rs` | No | Rustls TLS backend using `aws-lc-rs` |
 | `tls-native` | No | Platform/OpenSSL `native-tls` backend |
 | `memory` | No | Pure-Rust, zero-C `MemoryProvider` for fast in-memory testing without a database |
 
 ## Quick Start
+
+From a checkout, set `DATABASE_URL` to a MySQL or TiDB **test database** and run `cargo run --example basic`. The [example](examples/basic.rs) creates tables with the `example_` prefix, runs a greeting orchestration and prints `Hello, Duroxide!`. It uses a new instance ID on each run.
 
 ```rust
 use std::sync::Arc;
@@ -122,9 +124,15 @@ let provider = MysqlProvider::new_with_config(config).await?;
 # }
 ```
 
+For a deployment that requires TLS, SQLx can complete password authentication inside the encrypted connection. To omit the RSA exchange backend while keeping Rustls, use the following dependency and configure `VerifyIdentity` and the trusted CA as above.
+
+```toml
+duroxide-mysql-tidb = { version = "0.2", default-features = false, features = ["tls-rustls-ring"] }
+```
+
 ### Dynamic Pool Resolution (DNS SRV, Proxy Rotation, and TLS Reloads)
 
-When an external connection manager owns multiple per-host `MySqlPool`s (for example, DNS SRV discovery, proxy rotation, or rotating mTLS/credentials), avoid pinning a single startup pool via `from_pool`. Use `MysqlProvider::from_pool_fn` (or implement [`PoolResolver`]) so every storage operation resolves a currently live pool:
+When an external connection manager owns multiple per-host `MySqlPool`s (for example, DNS SRV discovery, proxy rotation, or rotating mTLS/credentials), avoid pinning a single startup pool via `from_pool`. Use `MysqlProvider::from_pool_fn` (or implement `PoolResolver`) so every storage operation resolves a currently live pool:
 
 ```rust,no_run
 use std::sync::Arc;
@@ -141,6 +149,13 @@ let provider = Arc::new(
 ```
 
 If the resolver returns `Err`, `MysqlProvider` surfaces a retryable `ProviderError` so the Duroxide runtime backs off and retries until a healthy pool is available.
+
+### Pool and queue tuning
+
+- Provider-managed pools use `READ COMMITTED` by default to reduce InnoDB gap locking during queue claims. With `from_pool` or a resolver, the caller owns session setup. Apply the desired isolation level to **every new connection** and point all pools at the same logical database and table prefix.
+- The default pool limit is 16 connections per provider-managed pool. Size all replicas together against the database connection limit. A larger candidate window can help when dispatchers repeatedly contend for the same visible rows. The default is 8 and the supported range is 1–64. Use `MysqlProviderConfig::candidate_batch_size`, or on provider main call `with_candidate_batch_size` on a provider constructed from an external pool.
+- For externally managed schemas, apply `schema_ddl(prefix)` before starting workers with `auto_migrate(false)`. Use the same prefix on every pool that serves that workload. This mode skips startup DDL and allows a resolver to initialize before a pool is available.
+- Both SQL and memory fetches short-poll. The runtime dispatcher controls idle polling intervals. To inspect internal acknowledgement retries, enable the `duroxide_mysql_tidb::provider=debug` tracing filter in your application's subscriber.
 
 ## In-Memory Provider (`memory` Feature)
 

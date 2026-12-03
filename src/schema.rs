@@ -79,6 +79,7 @@ pub fn schema_statements(table_prefix: &str) -> Result<Vec<String>, InitError> {
 /// Pre-resolved SQL table identifiers for a [`crate::MysqlProvider`] instance.
 #[derive(Debug, Clone)]
 pub(crate) struct SchemaNames {
+    pub(crate) prefix: String,
     pub(crate) instances: String,
     pub(crate) executions: String,
     pub(crate) history: String,
@@ -94,6 +95,7 @@ impl SchemaNames {
     pub(crate) fn new(prefix: &str) -> Result<Self, InitError> {
         validate_table_prefix(prefix)?;
         Ok(Self {
+            prefix: prefix.to_string(),
             instances: format!("`{prefix}instances`"),
             executions: format!("`{prefix}executions`"),
             history: format!("`{prefix}history`"),
@@ -107,19 +109,11 @@ impl SchemaNames {
     }
 }
 
-/// Builds a `sqlx` query from SQL constructed exclusively from validated [`SchemaNames`]
-/// identifiers and positional `?` placeholders (never untrusted user input).
-pub(crate) fn sql_query(
-    sql: String,
-) -> sqlx::query::Query<'static, sqlx::MySql, sqlx::mysql::MySqlArguments> {
-    sqlx::query(sqlx::AssertSqlSafe(sql))
-}
-
 /// Executes all `CREATE TABLE IF NOT EXISTS` statements sequentially against `pool`.
 pub(crate) async fn run_migrations(pool: &MySqlPool, prefix: &str) -> Result<(), InitError> {
     let statements = schema_statements(prefix)?;
     for stmt in statements {
-        sql_query(stmt).execute(pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(stmt)).execute(pool).await?;
     }
     Ok(())
 }

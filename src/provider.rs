@@ -7,15 +7,16 @@ use std::time::Duration;
 
 use duroxide::providers::{
     DispatcherCapabilityFilter, ExecutionMetadata, KvEntry, OrchestrationItem, Provider,
-    ProviderAdmin, ProviderError, ScheduledActivityIdentifier, SessionFetchConfig, TagFilter,
-    WorkItem,
+    ProviderAdmin, ProviderError, ScheduledActivityIdentifier, SemverRange, SessionFetchConfig,
+    TagFilter, WorkItem,
 };
 use duroxide::{Event, EventKind, SystemStats};
 use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 use sqlx::{Executor, MySql, Row, Transaction};
 use tracing::{debug, warn};
 
-use crate::config::MysqlProviderConfig;
+use crate::batch::{InsertBatch, MAX_BATCH_ROWS, packet_limit};
+use crate::config::{DEFAULT_CANDIDATE_BATCH_SIZE, MysqlProviderConfig};
 use crate::error::{
     InitError, is_duplicate_key_error, is_transient_conflict, sqlx_to_provider_error,
 };
@@ -23,6 +24,11 @@ use crate::id::{next_seq_id, now_millis, offset_millis, timestamp_after};
 use crate::schema::{SchemaNames, run_migrations};
 
 const MAX_TX_RETRIES: usize = 4;
+
+enum StoredHistory {
+    Events(Vec<Event>),
+    Corrupt(String),
+}
 
 /// Resolves a live [`MySqlPool`] for each storage operation performed by [`MysqlProvider`].
 ///
@@ -145,7 +151,6 @@ impl MysqlProvider<MySqlPool> {
         Self::from_resolver_internal(
             pool,
             tables,
-            config.table_prefix,
             config.auto_migrate,
             config.candidate_batch_size,
         )
@@ -249,14 +254,13 @@ impl<P: PoolResolver> MysqlProvider<P> {
         auto_migrate: bool,
     ) -> Result<Self, InitError> {
         let tables = SchemaNames::new(table_prefix)?;
-        Self::from_resolver_internal(resolver, tables, table_prefix.to_string(), auto_migrate, 8)
+        Self::from_resolver_internal(resolver, tables, auto_migrate, DEFAULT_CANDIDATE_BATCH_SIZE)
             .await
     }
 
     async fn from_resolver_internal(
         resolver: P,
         tables: SchemaNames,
-        prefix: String,
         auto_migrate: bool,
         candidate_batch_size: u32,
     ) -> Result<Self, InitError> {
@@ -264,13 +268,28 @@ impl<P: PoolResolver> MysqlProvider<P> {
             let pool = resolver.resolve_pool().map_err(|err| {
                 InitError::InvalidConfig(format!("failed to resolve pool for migrations: {err}"))
             })?;
-            run_migrations(&pool, &prefix).await?;
+            run_migrations(&pool, &tables.prefix).await?;
         }
         Ok(Self {
             pool: resolver,
             tables,
             candidate_batch_size,
         })
+    }
+
+    /// Returns the table prefix used for all operations on this provider.
+    #[must_use]
+    pub fn table_prefix(&self) -> &str {
+        &self.tables.prefix
+    }
+
+    /// Sets the maximum number of candidate queue entries to try per poll under contention.
+    /// Applies to externally supplied pools and resolvers as well as provider-owned pools.
+    /// Defaults to 8 and is clamped to the range 1 through 64.
+    #[must_use]
+    pub fn with_candidate_batch_size(mut self, size: u32) -> Self {
+        self.candidate_batch_size = crate::config::candidate_batch_size(size);
+        self
     }
 
     /// Resolves a live `sqlx::MySqlPool` from the configured [`PoolResolver`].
@@ -350,19 +369,13 @@ impl<P: PoolResolver> MysqlProvider<P> {
         }
     }
 
-    fn pack_semver(v: &semver::Version) -> i64 {
-        (v.major as i64)
-            .saturating_mul(1_000_000)
-            .saturating_add((v.minor as i64).saturating_mul(1_000))
-            .saturating_add(v.patch as i64)
-    }
-
     async fn read_history_in_tx(
         &self,
         tx: &mut Transaction<'_, MySql>,
         instance: &str,
         execution_id: Option<u64>,
-    ) -> Result<Vec<Event>, String> {
+    ) -> Result<StoredHistory, ProviderError> {
+        let error = |e| sqlx_to_provider_error("fetch_orchestration_item", e);
         let exec_id: i64 = match execution_id {
             Some(id) => id as i64,
             None => {
@@ -374,7 +387,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
                     .bind(instance)
                     .fetch_one(&mut **tx)
                     .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(error)?
             }
         };
 
@@ -382,24 +395,38 @@ impl<P: PoolResolver> MysqlProvider<P> {
             "SELECT event_data FROM {} WHERE instance_id = ? AND execution_id = ? ORDER BY event_id ASC",
             self.tables.history
         );
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(instance)
             .bind(exec_id)
             .fetch_all(&mut **tx)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(error)?;
 
         let mut events = Vec::with_capacity(rows.len());
-        for (idx, row) in rows.iter().enumerate() {
-            let event_data: String = row.try_get("event_data").map_err(|e| e.to_string())?;
-            let event: Event = serde_json::from_str(&event_data).map_err(|e| {
-                format!(
-                    "Failed to deserialize history event at position {idx} for instance '{instance}' execution {exec_id}: {e}"
-                )
-            })?;
-            events.push(event);
+        for (idx, raw) in rows.into_iter().enumerate() {
+            match serde_json::from_str(&raw) {
+                Ok(event) => events.push(event),
+                Err(e) => {
+                    return Ok(StoredHistory::Corrupt(format!(
+                        "Failed to deserialize history event at position {idx} for instance '{instance}' execution {exec_id}: {e}"
+                    )));
+                }
+            }
         }
-        Ok(events)
+        Ok(StoredHistory::Events(events))
+    }
+
+    /// Project live deltas and the stored rows that have no delta (including no tombstone).
+    /// Both arms bind the same instance. The projection is an internal SQL fragment.
+    fn effective_kv_sql(&self, projection: &'static str) -> String {
+        format!(
+            "SELECT {projection} FROM {delta} v WHERE v.instance_id = ? AND v.value IS NOT NULL \
+             UNION ALL \
+             SELECT {projection} FROM {store} v WHERE v.instance_id = ? AND NOT EXISTS (\
+                 SELECT 1 FROM {delta} d WHERE d.instance_id = v.instance_id AND d.kv_key = v.kv_key)",
+            delta = self.tables.kv_delta,
+            store = self.tables.kv_store
+        )
     }
 
     async fn get_kv_snapshot_in_tx(
@@ -445,6 +472,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
         instance: &str,
         execution_id: u64,
         events: &[Event],
+        packet_limit: u64,
     ) -> Result<(), ProviderError> {
         if events.is_empty() {
             return Ok(());
@@ -459,10 +487,23 @@ impl<P: PoolResolver> MysqlProvider<P> {
         }
 
         let created_at = now_millis();
-        let sql = format!(
-            "INSERT INTO {} (instance_id, execution_id, event_id, event_type, event_data, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            self.tables.history
+        let mut batch = InsertBatch::new(
+            format!(
+                "INSERT INTO {} (instance_id, execution_id, event_id, event_type, event_data, created_at) VALUES ",
+                self.tables.history
+            ),
+            packet_limit,
         );
+        let write_error = |err| {
+            if is_duplicate_key_error(&err) {
+                ProviderError::permanent(
+                    "ack_orchestration_item",
+                    format!("Duplicate event_id: {err}"),
+                )
+            } else {
+                sqlx_to_provider_error("ack_orchestration_item", err)
+            }
+        };
 
         for event in events {
             let event_type = Self::event_type_name(&event.kind);
@@ -472,35 +513,30 @@ impl<P: PoolResolver> MysqlProvider<P> {
                     format!("Event serialization error: {e}"),
                 )
             })?;
-            sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-                .bind(instance)
-                .bind(execution_id as i64)
-                .bind(event.event_id() as i64)
-                .bind(event_type)
-                .bind(event_data)
-                .bind(created_at)
-                .execute(&mut **tx)
+            batch
+                .push(
+                    tx,
+                    instance.len() + event_type.len() + event_data.len(),
+                    |mut row| {
+                        row.push_bind(instance)
+                            .push_bind(execution_id as i64)
+                            .push_bind(event.event_id() as i64)
+                            .push_bind(event_type)
+                            .push_bind(event_data)
+                            .push_bind(created_at);
+                    },
+                )
                 .await
-                .map_err(|e| {
-                    if is_duplicate_key_error(&e) {
-                        ProviderError::permanent(
-                            "ack_orchestration_item",
-                            format!("Duplicate event_id {}: {e}", event.event_id()),
-                        )
-                    } else {
-                        sqlx_to_provider_error("ack_orchestration_item", e)
-                    }
-                })?;
+                .map_err(write_error)?;
         }
-
-        Ok(())
+        batch.flush(tx).await.map_err(write_error)
     }
 
     async fn try_claim_orchestration_instance(
         &self,
         instance_id: &str,
         lock_timeout: Duration,
-        version_bounds: Option<(i64, i64)>,
+        version_range: Option<&SemverRange>,
     ) -> Result<Option<(OrchestrationItem, String, u32)>, ProviderError> {
         let pool = self.acquire_pool("fetch_orchestration_item")?;
         let mut tx = pool
@@ -570,7 +606,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
 
         // Re-verify capability filter under instance lock so concurrent metadata updates cannot slip by,
         // and incompatible instances are rolled back without leaving any lock or attempt increment.
-        if let Some((min_packed, max_packed)) = version_bounds {
+        if let Some(range) = version_range {
             let cap_sql = format!(
                 "SELECT e.duroxide_version_major, e.duroxide_version_minor, e.duroxide_version_patch \
                  FROM {} i \
@@ -584,12 +620,15 @@ impl<P: PoolResolver> MysqlProvider<P> {
                 .await
                 .map_err(|e| sqlx_to_provider_error("fetch_orchestration_item", e))?
             {
-                let major: Option<i64> = vrow.try_get("duroxide_version_major").ok().flatten();
-                let minor: Option<i64> = vrow.try_get("duroxide_version_minor").ok().flatten();
-                let patch: Option<i64> = vrow.try_get("duroxide_version_patch").ok().flatten();
+                let error = |e| sqlx_to_provider_error("fetch_orchestration_item", e);
+                let major: Option<i64> = vrow.try_get("duroxide_version_major").map_err(error)?;
+                let minor: Option<i64> = vrow.try_get("duroxide_version_minor").map_err(error)?;
+                let patch: Option<i64> = vrow.try_get("duroxide_version_patch").map_err(error)?;
                 if let (Some(maj), Some(min), Some(pat)) = (major, minor, patch) {
-                    let packed = maj * 1_000_000 + min * 1_000 + pat;
-                    if packed < min_packed || packed > max_packed {
+                    let pinned = (maj as u64, min as u64, pat as u64);
+                    let lower = (range.min.major, range.min.minor, range.min.patch);
+                    let upper = (range.max.major, range.max.minor, range.max.patch);
+                    if !(lower..=upper).contains(&pinned) {
                         let _ = tx.rollback().await;
                         return Ok(None);
                     }
@@ -636,12 +675,11 @@ impl<P: PoolResolver> MysqlProvider<P> {
         let mut max_attempt_count: u32 = 0;
         let mut work_items: Vec<WorkItem> = Vec::with_capacity(msg_rows.len());
         for row in &msg_rows {
-            if let Ok(ac) = row.try_get::<i64, _>("attempt_count") {
-                max_attempt_count = max_attempt_count.max(ac.max(0) as u32);
-            }
-            if let Ok(raw) = row.try_get::<String, _>("work_item")
-                && let Ok(parsed) = serde_json::from_str::<WorkItem>(&raw)
-            {
+            let error = |e| sqlx_to_provider_error("fetch_orchestration_item", e);
+            let attempts: i64 = row.try_get("attempt_count").map_err(error)?;
+            max_attempt_count = max_attempt_count.max(attempts.max(0) as u32);
+            let raw: String = row.try_get("work_item").map_err(error)?;
+            if let Ok(parsed) = serde_json::from_str::<WorkItem>(&raw) {
                 work_items.push(parsed);
             }
         }
@@ -679,140 +717,108 @@ impl<P: PoolResolver> MysqlProvider<P> {
             "SELECT orchestration_name, orchestration_version, current_execution_id FROM {} WHERE instance_id = ?",
             self.tables.instances
         );
-        let inst_row = sqlx::query(sqlx::AssertSqlSafe(inst_sql.as_str()))
-            .bind(instance_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("fetch_orchestration_item", e))?;
-
-        let (orchestration_name, orchestration_version, current_execution_id, history) =
-            if let Some(info) = inst_row {
-                let name: String = info.try_get("orchestration_name").map_err(|e| {
-                    ProviderError::permanent(
-                        "fetch_orchestration_item",
-                        format!("Failed to decode orchestration_name: {e}"),
-                    )
-                })?;
-                let version: Option<String> = info.try_get("orchestration_version").ok().flatten();
-                let exec_id: i64 = info.try_get("current_execution_id").map_err(|e| {
-                    ProviderError::permanent(
-                        "fetch_orchestration_item",
-                        format!("Failed to decode current_execution_id: {e}"),
-                    )
-                })?;
-
-                match self
-                    .read_history_in_tx(&mut tx, instance_id, Some(exec_id.max(1) as u64))
-                    .await
-                {
-                    Ok(hist) => {
-                        let resolved_ver = version.unwrap_or_else(|| "unknown".to_string());
-                        (name, resolved_ver, exec_id.max(1) as u64, hist)
-                    }
-                    Err(err_str) => {
-                        let error_msg = format!("Failed to deserialize history: {err_str}");
-                        warn!(
-                            instance = %instance_id,
-                            error = %error_msg,
-                            "History deserialization failed; returning item with history_error"
-                        );
-                        let resolved_ver = version.unwrap_or_else(|| "unknown".to_string());
-                        tx.commit()
-                            .await
-                            .map_err(|e| sqlx_to_provider_error("fetch_orchestration_item", e))?;
-                        return Ok(Some((
-                            OrchestrationItem {
-                                instance: instance_id.to_string(),
-                                orchestration_name: name,
-                                execution_id: exec_id.max(1) as u64,
-                                version: resolved_ver,
-                                history: Vec::new(),
-                                messages: work_items,
-                                history_error: Some(error_msg),
-                                kv_snapshot: HashMap::new(),
-                            },
-                            lock_token,
-                            max_attempt_count,
-                        )));
-                    }
-                }
-            } else {
-                let hist = self
-                    .read_history_in_tx(&mut tx, instance_id, None)
-                    .await
-                    .unwrap_or_default();
-
-                if let Some((name, version)) = hist.iter().find_map(|e| {
-                    if let EventKind::OrchestrationStarted { name, version, .. } = &e.kind {
-                        Some((name.clone(), version.clone()))
-                    } else {
-                        None
-                    }
-                }) {
-                    (name, version, 1u64, hist)
-                } else if let Some((orchestration, version)) =
-                    work_items.iter().find_map(|item| match item {
-                        WorkItem::StartOrchestration {
-                            orchestration,
-                            version,
-                            ..
-                        }
-                        | WorkItem::ContinueAsNew {
-                            orchestration,
-                            version,
-                            ..
-                        } => Some((orchestration.clone(), version.clone())),
-                        _ => None,
-                    })
-                {
-                    (
-                        orchestration,
-                        version.unwrap_or_else(|| "unknown".to_string()),
-                        1u64,
-                        Vec::new(),
-                    )
+        let info: Option<(String, Option<String>, i64)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(inst_sql))
+                .bind(instance_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| sqlx_to_provider_error("fetch_orchestration_item", e))?;
+        let execution_id = info.as_ref().map(|(_, _, id)| (*id).max(1) as u64);
+        let (mut history, history_error) = match self
+            .read_history_in_tx(&mut tx, instance_id, execution_id)
+            .await?
+        {
+            StoredHistory::Events(events) => (events, None),
+            StoredHistory::Corrupt(message) => (Vec::new(), Some(message)),
+        };
+        let (orchestration_name, orchestration_version, current_execution_id) =
+            if let Some((name, version, id)) = info {
+                (
+                    name,
+                    version.unwrap_or_else(|| "unknown".to_string()),
+                    id.max(1) as u64,
+                )
+            } else if let Some((name, version)) = history.iter().find_map(|e| {
+                if let EventKind::OrchestrationStarted { name, version, .. } = &e.kind {
+                    Some((name.clone(), version.clone()))
                 } else {
-                    let all_queue_messages = work_items
-                        .iter()
-                        .all(|item| matches!(item, WorkItem::QueueMessage { .. }));
-                    if all_queue_messages {
-                        warn!(
-                            instance = %instance_id,
-                            message_count = work_items.len(),
-                            "Dropping orphan queue messages enqueued before orchestration started"
-                        );
-                        let del_q_sql = format!(
-                            "DELETE FROM {} WHERE instance_id = ? AND lock_token = ?",
-                            self.tables.orchestrator_queue
-                        );
-                        sqlx::query(sqlx::AssertSqlSafe(del_q_sql.as_str()))
-                            .bind(instance_id)
-                            .bind(&lock_token)
-                            .execute(&mut *tx)
-                            .await
-                            .map_err(|e| sqlx_to_provider_error("fetch_orchestration_item", e))?;
-                        let del_lock_sql = format!(
-                            "DELETE FROM {} WHERE instance_id = ? AND lock_token = ?",
-                            self.tables.instance_locks
-                        );
-                        sqlx::query(sqlx::AssertSqlSafe(del_lock_sql.as_str()))
-                            .bind(instance_id)
-                            .bind(&lock_token)
-                            .execute(&mut *tx)
-                            .await
-                            .map_err(|e| sqlx_to_provider_error("fetch_orchestration_item", e))?;
-                        tx.commit()
-                            .await
-                            .map_err(|e| sqlx_to_provider_error("fetch_orchestration_item", e))?;
-                        return Ok(None);
+                    None
+                }
+            }) {
+                (name, version, 1u64)
+            } else if let Some((orchestration, version)) =
+                work_items.iter().find_map(|item| match item {
+                    WorkItem::StartOrchestration {
+                        orchestration,
+                        version,
+                        ..
                     }
-
-                    let _ = tx.rollback().await;
+                    | WorkItem::ContinueAsNew {
+                        orchestration,
+                        version,
+                        ..
+                    } => Some((orchestration.clone(), version.clone())),
+                    _ => None,
+                })
+            {
+                history.clear();
+                (
+                    orchestration,
+                    version.unwrap_or_else(|| "unknown".to_string()),
+                    1u64,
+                )
+            } else if let Some(message) = history_error {
+                // No metadata or start message identifies the handler. Preserve the queue.
+                return Err(ProviderError::permanent(
+                    "fetch_orchestration_item",
+                    message,
+                ));
+            } else {
+                let all_queue_messages = work_items
+                    .iter()
+                    .all(|item| matches!(item, WorkItem::QueueMessage { .. }));
+                if all_queue_messages {
+                    warn!(
+                        instance = %instance_id,
+                        message_count = work_items.len(),
+                        "Dropping orphan queue messages enqueued before orchestration started"
+                    );
+                    let del_q_sql = format!(
+                        "DELETE FROM {} WHERE instance_id = ? AND lock_token = ?",
+                        self.tables.orchestrator_queue
+                    );
+                    sqlx::query(sqlx::AssertSqlSafe(del_q_sql.as_str()))
+                        .bind(instance_id)
+                        .bind(&lock_token)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| sqlx_to_provider_error("fetch_orchestration_item", e))?;
+                    let del_lock_sql = format!(
+                        "DELETE FROM {} WHERE instance_id = ? AND lock_token = ?",
+                        self.tables.instance_locks
+                    );
+                    sqlx::query(sqlx::AssertSqlSafe(del_lock_sql.as_str()))
+                        .bind(instance_id)
+                        .bind(&lock_token)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| sqlx_to_provider_error("fetch_orchestration_item", e))?;
+                    tx.commit()
+                        .await
+                        .map_err(|e| sqlx_to_provider_error("fetch_orchestration_item", e))?;
                     return Ok(None);
                 }
+
+                let _ = tx.rollback().await;
+                return Ok(None);
             };
 
-        let kv_snapshot = self.get_kv_snapshot_in_tx(&mut tx, instance_id).await?;
+        let kv_snapshot = if let Some(error) = &history_error {
+            warn!(instance = %instance_id, %error, "Returning orchestration item with corrupt history");
+            HashMap::new()
+        } else {
+            self.get_kv_snapshot_in_tx(&mut tx, instance_id).await?
+        };
 
         tx.commit()
             .await
@@ -833,7 +839,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
                 version: orchestration_version,
                 history,
                 messages: work_items,
-                history_error: None,
+                history_error,
                 kv_snapshot,
             },
             lock_token,
@@ -841,31 +847,27 @@ impl<P: PoolResolver> MysqlProvider<P> {
         )))
     }
 
-    async fn resolve_instance_by_lock_token(
+    /// Look up the token through its index, then lock and recheck the primary-key row.
+    /// The inner lookup is a nonlocking read. The outer locking read uses the same
+    /// primary-key lock order as claims, even if the lease changed during lookup.
+    async fn lock_orchestration_lease(
         &self,
-        operation: &str,
-        lock_token: &str,
-    ) -> Result<Option<String>, ProviderError> {
-        let pool = self.acquire_pool(operation)?;
+        tx: &mut Transaction<'_, MySql>,
+        operation: &'static str,
+        token: &str,
+    ) -> Result<Option<(String, i64)>, ProviderError> {
         let sql = format!(
-            "SELECT instance_id FROM {} WHERE lock_token = ? LIMIT 1",
-            self.tables.instance_locks
+            "SELECT l.instance_id, l.locked_until FROM {locks} l FORCE INDEX (PRIMARY) \
+             WHERE l.instance_id = (SELECT t.instance_id FROM {locks} t WHERE t.lock_token = ? LIMIT 1) \
+               AND l.lock_token = ? FOR UPDATE",
+            locks = self.tables.instance_locks
         );
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(lock_token)
-            .fetch_optional(&pool)
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(token)
+            .bind(token)
+            .fetch_optional(&mut **tx)
             .await
-            .map_err(|e| sqlx_to_provider_error(operation, e))?;
-
-        match row {
-            Some(r) => {
-                let id: String = r
-                    .try_get("instance_id")
-                    .map_err(|e| sqlx_to_provider_error(operation, e))?;
-                Ok(Some(id))
-            }
-            None => Ok(None),
-        }
+            .map_err(|e| sqlx_to_provider_error(operation, e))
     }
 
     async fn try_claim_worker_candidate(
@@ -1076,9 +1078,10 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         _poll_timeout: Duration,
         filter: Option<&DispatcherCapabilityFilter>,
     ) -> Result<Option<(OrchestrationItem, String, u32)>, ProviderError> {
-        let version_bounds = if let Some(cap_filter) = filter {
+        // Duroxide 0.2.1 validates only the first supported range.
+        let version_range = if let Some(cap_filter) = filter {
             match cap_filter.supported_duroxide_versions.first() {
-                Some(range) => Some((Self::pack_semver(&range.min), Self::pack_semver(&range.max))),
+                Some(range) => Some(range),
                 None => return Ok(None),
             }
         } else {
@@ -1090,7 +1093,7 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         let batch_limit = self.candidate_batch_size;
 
         // Fetch distinct candidate instances ordered by their earliest visible message id.
-        let candidates: Vec<String> = if let Some((min_packed, max_packed)) = version_bounds {
+        let candidates: Vec<String> = if let Some(range) = version_range {
             let sql = format!(
                 "SELECT q.instance_id, MIN(q.id) AS min_id \
                  FROM {} q \
@@ -1101,7 +1104,8 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
                    AND (il.instance_id IS NULL OR il.locked_until <= ?) \
                    AND ( \
                      e.duroxide_version_major IS NULL \
-                     OR (e.duroxide_version_major * 1000000 + e.duroxide_version_minor * 1000 + e.duroxide_version_patch) BETWEEN ? AND ? \
+                     OR ((CAST(e.duroxide_version_major AS UNSIGNED), CAST(e.duroxide_version_minor AS UNSIGNED), CAST(e.duroxide_version_patch AS UNSIGNED)) >= (?, ?, ?) \
+                       AND (CAST(e.duroxide_version_major AS UNSIGNED), CAST(e.duroxide_version_minor AS UNSIGNED), CAST(e.duroxide_version_patch AS UNSIGNED)) <= (?, ?, ?)) \
                    ) \
                  GROUP BY q.instance_id \
                  ORDER BY min_id ASC \
@@ -1111,18 +1115,19 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
                 self.tables.instances,
                 self.tables.executions
             );
-            let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(now_ms)
                 .bind(now_ms)
-                .bind(min_packed)
-                .bind(max_packed)
+                .bind(range.min.major)
+                .bind(range.min.minor)
+                .bind(range.min.patch)
+                .bind(range.max.major)
+                .bind(range.max.minor)
+                .bind(range.max.patch)
                 .bind(batch_limit)
                 .fetch_all(&pool)
                 .await
-                .map_err(|e| sqlx_to_provider_error("fetch_orchestration_item", e))?;
-            rows.iter()
-                .filter_map(|r| r.try_get::<String, _>("instance_id").ok())
-                .collect()
+                .map_err(|e| sqlx_to_provider_error("fetch_orchestration_item", e))?
         } else {
             let sql = format!(
                 "SELECT q.instance_id, MIN(q.id) AS min_id \
@@ -1135,21 +1140,18 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
                  LIMIT ?",
                 self.tables.orchestrator_queue, self.tables.instance_locks
             );
-            let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(now_ms)
                 .bind(now_ms)
                 .bind(batch_limit)
                 .fetch_all(&pool)
                 .await
-                .map_err(|e| sqlx_to_provider_error("fetch_orchestration_item", e))?;
-            rows.iter()
-                .filter_map(|r| r.try_get::<String, _>("instance_id").ok())
-                .collect()
+                .map_err(|e| sqlx_to_provider_error("fetch_orchestration_item", e))?
         };
 
         for candidate in candidates {
             if let Some(claimed) = self
-                .try_claim_orchestration_instance(&candidate, lock_timeout, version_bounds)
+                .try_claim_orchestration_instance(&candidate, lock_timeout, version_range)
                 .await?
             {
                 return Ok(Some(claimed));
@@ -1169,20 +1171,9 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         metadata: ExecutionMetadata,
         cancelled_activities: Vec<ScheduledActivityIdentifier>,
     ) -> Result<(), ProviderError> {
-        let Some(instance_id) = self
-            .resolve_instance_by_lock_token("ack_orchestration_item", lock_token)
-            .await?
-        else {
-            return Err(ProviderError::permanent(
-                "ack_orchestration_item",
-                "Invalid lock token",
-            ));
-        };
-
         for attempt in 0..MAX_TX_RETRIES {
             let res = self
                 .ack_orchestration_item_once(
-                    &instance_id,
                     lock_token,
                     execution_id,
                     &history_delta,
@@ -1195,7 +1186,14 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
             match res {
                 Ok(()) => return Ok(()),
                 Err(e) if e.is_retryable() && attempt + 1 < MAX_TX_RETRIES => {
-                    tokio::time::sleep(Duration::from_millis(2 * (attempt as u64 + 1))).await;
+                    let backoff_ms = 2 * (attempt as u64 + 1);
+                    debug!(
+                        operation = "ack_orchestration_item",
+                        attempt = attempt + 1,
+                        backoff_ms,
+                        "Retrying orchestration acknowledgement"
+                    );
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -1212,8 +1210,14 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         delay: Option<Duration>,
         ignore_attempt: bool,
     ) -> Result<(), ProviderError> {
-        let Some(instance_id) = self
-            .resolve_instance_by_lock_token("abandon_orchestration_item", lock_token)
+        let pool = self.acquire_pool("abandon_orchestration_item")?;
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| sqlx_to_provider_error("abandon_orchestration_item", e))?;
+
+        let Some((instance_id, _)) = self
+            .lock_orchestration_lease(&mut tx, "abandon_orchestration_item", lock_token)
             .await?
         else {
             return Err(ProviderError::permanent(
@@ -1221,32 +1225,6 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
                 "Invalid lock token",
             ));
         };
-
-        let pool = self.acquire_pool("abandon_orchestration_item")?;
-        let mut tx = pool
-            .begin()
-            .await
-            .map_err(|e| sqlx_to_provider_error("abandon_orchestration_item", e))?;
-
-        // Step 1: Lock & delete instance_locks row FIRST.
-        let lock_sql = format!(
-            "SELECT lock_token FROM {} WHERE instance_id = ? AND lock_token = ? FOR UPDATE",
-            self.tables.instance_locks
-        );
-        let held = sqlx::query(sqlx::AssertSqlSafe(lock_sql.as_str()))
-            .bind(&instance_id)
-            .bind(lock_token)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("abandon_orchestration_item", e))?;
-
-        if held.is_none() {
-            let _ = tx.rollback().await;
-            return Err(ProviderError::permanent(
-                "abandon_orchestration_item",
-                "Invalid lock token",
-            ));
-        }
 
         // Step 2: Update only the orchestrator_queue rows tagged by this fetch, releasing their lock_token.
         match (ignore_attempt, delay) {
@@ -1341,8 +1319,14 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         token: &str,
         extend_for: Duration,
     ) -> Result<(), ProviderError> {
-        let Some(instance_id) = self
-            .resolve_instance_by_lock_token("renew_orchestration_item_lock", token)
+        let pool = self.acquire_pool("renew_orchestration_item_lock")?;
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| sqlx_to_provider_error("renew_orchestration_item_lock", e))?;
+
+        let Some((instance_id, current_until)) = self
+            .lock_orchestration_lease(&mut tx, "renew_orchestration_item_lock", token)
             .await?
         else {
             return Err(ProviderError::permanent(
@@ -1350,38 +1334,7 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
                 "Lock token invalid, expired, or already acked",
             ));
         };
-
-        let pool = self.acquire_pool("renew_orchestration_item_lock")?;
-        let mut tx = pool
-            .begin()
-            .await
-            .map_err(|e| sqlx_to_provider_error("renew_orchestration_item_lock", e))?;
-
-        // Step 1: Lock `instance_locks` FIRST, then read `now_ms` after waiting for lock.
-        let lock_sql = format!(
-            "SELECT locked_until FROM {} WHERE instance_id = ? AND lock_token = ? FOR UPDATE",
-            self.tables.instance_locks
-        );
-        let row = sqlx::query(sqlx::AssertSqlSafe(lock_sql.as_str()))
-            .bind(&instance_id)
-            .bind(token)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("renew_orchestration_item_lock", e))?;
-
         let now_ms = now_millis();
-        let Some(row) = row else {
-            let _ = tx.rollback().await;
-            return Err(ProviderError::permanent(
-                "renew_orchestration_item_lock",
-                "Lock token invalid, expired, or already acked",
-            ));
-        };
-
-        let current_until: i64 = row
-            .try_get("locked_until")
-            .map_err(|e| sqlx_to_provider_error("renew_orchestration_item_lock", e))?;
-
         if current_until <= now_ms {
             let _ = tx.rollback().await;
             return Err(ProviderError::permanent(
@@ -1497,7 +1450,10 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
             .await
             .map_err(|e| sqlx_to_provider_error("append_with_execution", e))?;
 
-        self.append_history_in_tx(&mut tx, instance, execution_id, &new_events)
+        let packet_limit = packet_limit(&mut tx, new_events.len())
+            .await
+            .map_err(|e| sqlx_to_provider_error("append_with_execution", e))?;
+        self.append_history_in_tx(&mut tx, instance, execution_id, &new_events, packet_limit)
             .await?;
 
         tx.commit()
@@ -1667,10 +1623,9 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         };
 
         for row in candidate_rows {
-            let Ok(id) = row.try_get::<i64, _>("id") else {
-                continue;
-            };
-            let sess_id: Option<String> = row.try_get("session_id").ok().flatten();
+            let error = |e| sqlx_to_provider_error("fetch_work_item", e);
+            let id: i64 = row.try_get("id").map_err(error)?;
+            let sess_id: Option<String> = row.try_get("session_id").map_err(error)?;
             if let Some(claimed) = self
                 .try_claim_worker_candidate(id, sess_id.as_deref(), lock_timeout, session)
                 .await?
@@ -1715,8 +1670,12 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         let id: i64 = row
             .try_get("id")
             .map_err(|e| sqlx_to_provider_error("ack_work_item", e))?;
-        let session_id: Option<String> = row.try_get("session_id").ok().flatten();
-        let locked_until: Option<i64> = row.try_get("locked_until").ok().flatten();
+        let session_id: Option<String> = row
+            .try_get("session_id")
+            .map_err(|e| sqlx_to_provider_error("ack_work_item", e))?;
+        let locked_until: Option<i64> = row
+            .try_get("locked_until")
+            .map_err(|e| sqlx_to_provider_error("ack_work_item", e))?;
 
         if locked_until.unwrap_or(0) <= now_ms {
             let _ = tx.rollback().await;
@@ -1815,11 +1774,12 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         let id: i64 = row
             .try_get("id")
             .map_err(|e| sqlx_to_provider_error("renew_work_item_lock", e))?;
-        let session_id: Option<String> = row.try_get("session_id").ok().flatten();
+        let session_id: Option<String> = row
+            .try_get("session_id")
+            .map_err(|e| sqlx_to_provider_error("renew_work_item_lock", e))?;
         let current_until: i64 = row
             .try_get::<Option<i64>, _>("locked_until")
-            .ok()
-            .flatten()
+            .map_err(|e| sqlx_to_provider_error("renew_work_item_lock", e))?
             .unwrap_or(0);
 
         let now_ms = now_millis();
@@ -1989,8 +1949,12 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
 
         match row {
             Some(r) => {
-                let status: Option<String> = r.try_get("custom_status").ok().flatten();
-                let ver: i64 = r.try_get("custom_status_version").unwrap_or(0);
+                let status: Option<String> = r
+                    .try_get("custom_status")
+                    .map_err(|e| sqlx_to_provider_error("get_custom_status", e))?;
+                let ver: i64 = r
+                    .try_get("custom_status_version")
+                    .map_err(|e| sqlx_to_provider_error("get_custom_status", e))?;
                 Ok(Some((status, ver.max(0) as u64)))
             }
             None => Ok(None),
@@ -2003,43 +1967,23 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         key: &str,
     ) -> Result<Option<String>, ProviderError> {
         let pool = self.acquire_pool("get_kv_value")?;
-        let delta_sql = format!(
-            "SELECT value FROM {} WHERE instance_id = ? AND kv_key = ?",
-            self.tables.kv_delta
+        let sql = format!(
+            "SELECT value FROM (\
+                 SELECT value, 0 AS priority FROM {} WHERE instance_id = ? AND kv_key = ? \
+                 UNION ALL \
+                 SELECT value, 1 AS priority FROM {} WHERE instance_id = ? AND kv_key = ?\
+             ) candidates ORDER BY priority LIMIT 1",
+            self.tables.kv_delta, self.tables.kv_store
         );
-        if let Some(drow) = sqlx::query(sqlx::AssertSqlSafe(delta_sql.as_str()))
+        sqlx::query_scalar::<_, Option<String>>(sqlx::AssertSqlSafe(sql))
+            .bind(instance)
+            .bind(key)
             .bind(instance)
             .bind(key)
             .fetch_optional(&pool)
             .await
-            .map_err(|e| sqlx_to_provider_error("get_kv_value", e))?
-        {
-            let value: Option<String> = drow
-                .try_get("value")
-                .map_err(|e| sqlx_to_provider_error("get_kv_value", e))?;
-            return Ok(value);
-        }
-
-        let store_sql = format!(
-            "SELECT value FROM {} WHERE instance_id = ? AND kv_key = ?",
-            self.tables.kv_store
-        );
-        let srow = sqlx::query(sqlx::AssertSqlSafe(store_sql.as_str()))
-            .bind(instance)
-            .bind(key)
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("get_kv_value", e))?;
-
-        match srow {
-            Some(r) => {
-                let value: String = r
-                    .try_get("value")
-                    .map_err(|e| sqlx_to_provider_error("get_kv_value", e))?;
-                Ok(Some(value))
-            }
-            None => Ok(None),
-        }
+            .map(Option::flatten)
+            .map_err(|e| sqlx_to_provider_error("get_kv_value", e))
     }
 
     async fn get_kv_all_values(
@@ -2047,55 +1991,14 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         instance: &str,
     ) -> Result<HashMap<String, String>, ProviderError> {
         let pool = self.acquire_pool("get_kv_all_values")?;
-        let store_sql = format!(
-            "SELECT kv_key, value FROM {} WHERE instance_id = ?",
-            self.tables.kv_store
-        );
-        let store_rows = sqlx::query(sqlx::AssertSqlSafe(store_sql.as_str()))
+        let sql = self.effective_kv_sql("v.kv_key, v.value");
+        let rows: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(instance)
             .bind(instance)
             .fetch_all(&pool)
             .await
             .map_err(|e| sqlx_to_provider_error("get_kv_all_values", e))?;
-
-        let mut map = HashMap::with_capacity(store_rows.len());
-        for row in store_rows {
-            let k: String = row
-                .try_get("kv_key")
-                .map_err(|e| sqlx_to_provider_error("get_kv_all_values", e))?;
-            let v: String = row
-                .try_get("value")
-                .map_err(|e| sqlx_to_provider_error("get_kv_all_values", e))?;
-            map.insert(k, v);
-        }
-
-        let delta_sql = format!(
-            "SELECT kv_key, value FROM {} WHERE instance_id = ?",
-            self.tables.kv_delta
-        );
-        let delta_rows = sqlx::query(sqlx::AssertSqlSafe(delta_sql.as_str()))
-            .bind(instance)
-            .fetch_all(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("get_kv_all_values", e))?;
-
-        for row in delta_rows {
-            let k: String = row
-                .try_get("kv_key")
-                .map_err(|e| sqlx_to_provider_error("get_kv_all_values", e))?;
-            let v: Option<String> = row
-                .try_get("value")
-                .map_err(|e| sqlx_to_provider_error("get_kv_all_values", e))?;
-            match v {
-                Some(val) => {
-                    map.insert(k, val);
-                }
-                None => {
-                    map.remove(&k);
-                }
-            }
-        }
-
-        Ok(map)
+        Ok(rows.into_iter().collect())
     }
 
     async fn get_instance_stats(
@@ -2103,62 +2006,40 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         instance: &str,
     ) -> Result<Option<SystemStats>, ProviderError> {
         let pool = self.acquire_pool("get_instance_stats")?;
-        let inst_sql = format!(
-            "SELECT current_execution_id FROM {} WHERE instance_id = ?",
-            self.tables.instances
+        let kv_bytes = self.effective_kv_sql("OCTET_LENGTH(v.value) AS bytes");
+        let sql = format!(
+            "SELECT hist.event_count, hist.history_bytes, hist.first_event, kv.key_count, kv.value_bytes \
+             FROM (\
+                 SELECT COUNT(h.event_id) AS event_count, \
+                        CAST(COALESCE(SUM(OCTET_LENGTH(h.event_data)), 0) AS SIGNED) AS history_bytes, \
+                        MAX(CASE WHEN h.event_id = 1 THEN h.event_data END) AS first_event \
+                 FROM {} i LEFT JOIN {} h ON h.instance_id = i.instance_id AND h.execution_id = i.current_execution_id \
+                 WHERE i.instance_id = ? GROUP BY i.instance_id\
+             ) hist CROSS JOIN (\
+                 SELECT COUNT(*) AS key_count, CAST(COALESCE(SUM(bytes), 0) AS SIGNED) AS value_bytes \
+                 FROM ({kv_bytes}) live_keys\
+             ) kv",
+            self.tables.instances, self.tables.history
         );
-        let Some(inst_row) = sqlx::query(sqlx::AssertSqlSafe(inst_sql.as_str()))
+        let error = |e| sqlx_to_provider_error("get_instance_stats", e);
+        let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(instance)
+            .bind(instance)
             .bind(instance)
             .fetch_optional(&pool)
             .await
-            .map_err(|e| sqlx_to_provider_error("get_instance_stats", e))?
+            .map_err(error)?
         else {
             return Ok(None);
         };
 
-        let exec_id: i64 = inst_row
-            .try_get("current_execution_id")
-            .map_err(|e| sqlx_to_provider_error("get_instance_stats", e))?;
-
-        let hist_sql = format!(
-            "SELECT COUNT(*) AS cnt, CAST(COALESCE(SUM(OCTET_LENGTH(event_data)), 0) AS SIGNED) AS size_bytes \
-             FROM {} WHERE instance_id = ? AND execution_id = ?",
-            self.tables.history
-        );
-        let hist_row = sqlx::query(sqlx::AssertSqlSafe(hist_sql.as_str()))
-            .bind(instance)
-            .bind(exec_id)
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("get_instance_stats", e))?;
-
-        let history_event_count: i64 = hist_row
-            .try_get("cnt")
-            .map_err(|e| sqlx_to_provider_error("get_instance_stats", e))?;
-        let history_size_bytes: i64 = hist_row
-            .try_get("size_bytes")
-            .map_err(|e| sqlx_to_provider_error("get_instance_stats", e))?;
-
-        let merged_kv = self.get_kv_all_values(instance).await?;
-        let kv_user_key_count = merged_kv.len() as u64;
-        let kv_total_value_bytes: u64 = merged_kv.values().map(|v| v.len() as u64).sum();
-
-        let first_event_sql = format!(
-            "SELECT event_data FROM {} WHERE instance_id = ? AND execution_id = ? AND event_id = 1",
-            self.tables.history
-        );
-        let first_row = sqlx::query(sqlx::AssertSqlSafe(first_event_sql.as_str()))
-            .bind(instance)
-            .bind(exec_id)
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("get_instance_stats", e))?;
-
-        let queue_pending_count = match first_row {
-            Some(row) => {
-                let raw: String = row
-                    .try_get("event_data")
-                    .map_err(|e| sqlx_to_provider_error("get_instance_stats", e))?;
+        let history_event_count: i64 = row.try_get("event_count").map_err(error)?;
+        let history_size_bytes: i64 = row.try_get("history_bytes").map_err(error)?;
+        let kv_user_key_count: i64 = row.try_get("key_count").map_err(error)?;
+        let kv_total_value_bytes: i64 = row.try_get("value_bytes").map_err(error)?;
+        let first_event: Option<String> = row.try_get("first_event").map_err(error)?;
+        let queue_pending_count = match first_event {
+            Some(raw) => {
                 let event: Event = serde_json::from_str(&raw).map_err(|e| {
                     ProviderError::permanent(
                         "get_instance_stats",
@@ -2180,8 +2061,8 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
             history_event_count: history_event_count.max(0) as u64,
             history_size_bytes: history_size_bytes.max(0) as u64,
             queue_pending_count,
-            kv_user_key_count,
-            kv_total_value_bytes,
+            kv_user_key_count: kv_user_key_count.max(0) as u64,
+            kv_total_value_bytes: kv_total_value_bytes.max(0) as u64,
         }))
     }
 }
@@ -2190,7 +2071,6 @@ impl<P: PoolResolver> MysqlProvider<P> {
     #[allow(clippy::too_many_arguments)]
     async fn ack_orchestration_item_once(
         &self,
-        instance_id: &str,
         lock_token: &str,
         execution_id: u64,
         history_delta: &[Event],
@@ -2205,29 +2085,17 @@ impl<P: PoolResolver> MysqlProvider<P> {
             .await
             .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
 
-        // Step 1: Lock `instance_locks` FIRST and validate token + lease expiry after lock wait.
-        let lock_sql = format!(
-            "SELECT locked_until FROM {} WHERE instance_id = ? AND lock_token = ? FOR UPDATE",
-            self.tables.instance_locks
-        );
-        let lock_row = sqlx::query(sqlx::AssertSqlSafe(lock_sql.as_str()))
-            .bind(instance_id)
-            .bind(lock_token)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
-
-        let now_ms = now_millis();
-        let Some(lock_row) = lock_row else {
-            let _ = tx.rollback().await;
+        let Some((instance_id, locked_until)) = self
+            .lock_orchestration_lease(&mut tx, "ack_orchestration_item", lock_token)
+            .await?
+        else {
             return Err(ProviderError::permanent(
                 "ack_orchestration_item",
                 "Invalid lock token",
             ));
         };
-        let locked_until: i64 = lock_row
-            .try_get("locked_until")
-            .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
+        let instance_id = instance_id.as_str();
+        let now_ms = now_millis();
         if locked_until <= now_ms {
             let _ = tx.rollback().await;
             return Err(ProviderError::permanent(
@@ -2325,8 +2193,24 @@ impl<P: PoolResolver> MysqlProvider<P> {
         }
 
         // Step 5: Append history_delta events (duplicate event_id fails & rolls back entire turn).
-        self.append_history_in_tx(&mut tx, instance_id, execution_id, history_delta)
-            .await?;
+        let write_error = |e| sqlx_to_provider_error("ack_orchestration_item", e);
+        let packet_limit = packet_limit(
+            &mut tx,
+            history_delta
+                .len()
+                .max(worker_items.len())
+                .max(orchestrator_items.len()),
+        )
+        .await
+        .map_err(write_error)?;
+        self.append_history_in_tx(
+            &mut tx,
+            instance_id,
+            execution_id,
+            history_delta,
+            packet_limit,
+        )
+        .await?;
 
         // Step 6: Update execution status/output when provided in metadata.
         if let Some(status) = &metadata.status {
@@ -2454,34 +2338,19 @@ impl<P: PoolResolver> MysqlProvider<P> {
                         .await
                         .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
 
-                    let store_keys_sql = format!(
-                        "SELECT kv_key FROM {} WHERE instance_id = ?",
-                        self.tables.kv_store
-                    );
-                    let store_keys = sqlx::query(sqlx::AssertSqlSafe(store_keys_sql.as_str()))
-                        .bind(instance_id)
-                        .fetch_all(&mut *tx)
-                        .await
-                        .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
-
-                    let ins_tomb_sql = format!(
+                    let tombstones = format!(
                         "INSERT INTO {} (instance_id, kv_key, value, last_updated_at_ms) \
-                         VALUES (?, ?, NULL, ?) \
-                         ON DUPLICATE KEY UPDATE instance_id = instance_id",
-                        self.tables.kv_delta
+                         SELECT s.instance_id, s.kv_key, NULL, ? FROM {} s WHERE s.instance_id = ? \
+                         ON DUPLICATE KEY UPDATE value = NULL, last_updated_at_ms = ?",
+                        self.tables.kv_delta, self.tables.kv_store
                     );
-                    for krow in store_keys {
-                        let k: String = krow
-                            .try_get("kv_key")
-                            .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
-                        sqlx::query(sqlx::AssertSqlSafe(ins_tomb_sql.as_str()))
-                            .bind(instance_id)
-                            .bind(k)
-                            .bind(now_ms)
-                            .execute(&mut *tx)
-                            .await
-                            .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
-                    }
+                    sqlx::query(sqlx::AssertSqlSafe(tombstones))
+                        .bind(now_ms)
+                        .bind(instance_id)
+                        .bind(now_ms)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(write_error)?;
                 }
                 _ => {}
             }
@@ -2492,58 +2361,30 @@ impl<P: PoolResolver> MysqlProvider<P> {
             .as_deref()
             .is_some_and(|s| s == "Completed" || s == "ContinuedAsNew" || s == "Failed");
         if is_terminal {
-            let read_delta_sql = format!(
-                "SELECT kv_key, value, last_updated_at_ms FROM {} WHERE instance_id = ?",
-                self.tables.kv_delta
-            );
-            let delta_rows = sqlx::query(sqlx::AssertSqlSafe(read_delta_sql.as_str()))
-                .bind(instance_id)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
-
-            let upsert_store_sql = format!(
+            let upsert = format!(
                 "INSERT INTO {} (instance_id, kv_key, value, last_updated_at_ms) \
-                 VALUES (?, ?, ?, ?) \
-                 ON DUPLICATE KEY UPDATE value = ?, last_updated_at_ms = ?",
-                self.tables.kv_store
+                 SELECT d.instance_id, d.kv_key, d.value, d.last_updated_at_ms FROM {} d \
+                 WHERE d.instance_id = ? AND d.value IS NOT NULL \
+                 ON DUPLICATE KEY UPDATE value = d.value, last_updated_at_ms = d.last_updated_at_ms",
+                self.tables.kv_store, self.tables.kv_delta
             );
-            let del_store_sql = format!(
-                "DELETE FROM {} WHERE instance_id = ? AND kv_key = ?",
-                self.tables.kv_store
+            sqlx::query(sqlx::AssertSqlSafe(upsert))
+                .bind(instance_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(write_error)?;
+
+            let delete = format!(
+                "DELETE s FROM {} s JOIN {} d \
+                 ON d.instance_id = s.instance_id AND d.kv_key = s.kv_key \
+                 WHERE d.instance_id = ? AND d.value IS NULL",
+                self.tables.kv_store, self.tables.kv_delta
             );
-
-            for drow in delta_rows {
-                let k: String = drow
-                    .try_get("kv_key")
-                    .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
-                let v: Option<String> = drow
-                    .try_get("value")
-                    .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
-                let ts: i64 = drow
-                    .try_get("last_updated_at_ms")
-                    .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
-
-                if let Some(val) = v {
-                    sqlx::query(sqlx::AssertSqlSafe(upsert_store_sql.as_str()))
-                        .bind(instance_id)
-                        .bind(&k)
-                        .bind(&val)
-                        .bind(ts)
-                        .bind(&val)
-                        .bind(ts)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
-                } else {
-                    sqlx::query(sqlx::AssertSqlSafe(del_store_sql.as_str()))
-                        .bind(instance_id)
-                        .bind(&k)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
-                }
-            }
+            sqlx::query(sqlx::AssertSqlSafe(delete))
+                .bind(instance_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(write_error)?;
 
             let clear_delta_sql =
                 format!("DELETE FROM {} WHERE instance_id = ?", self.tables.kv_delta);
@@ -2556,10 +2397,12 @@ impl<P: PoolResolver> MysqlProvider<P> {
 
         // Step 9: Enqueue worker_items BEFORE deleting cancelled_activities (critical ordering).
         if !worker_items.is_empty() {
-            let ins_wq_sql = format!(
-                "INSERT INTO {} (id, work_item, visible_at, created_at, instance_id, execution_id, activity_id, session_id, tag) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                self.tables.worker_queue
+            let mut batch = InsertBatch::new(
+                format!(
+                    "INSERT INTO {} (id, work_item, visible_at, created_at, instance_id, execution_id, activity_id, session_id, tag) VALUES ",
+                    self.tables.worker_queue
+                ),
+                packet_limit,
             );
             for item in worker_items {
                 let (act_inst, act_exec, act_id, sess_id, tag) = match item {
@@ -2585,31 +2428,37 @@ impl<P: PoolResolver> MysqlProvider<P> {
                         format!("Serialization error: {e}"),
                     )
                 })?;
-                sqlx::query(sqlx::AssertSqlSafe(ins_wq_sql.as_str()))
-                    .bind(next_seq_id())
-                    .bind(raw)
-                    .bind(now_ms)
-                    .bind(now_ms)
-                    .bind(act_inst)
-                    .bind(act_exec)
-                    .bind(act_id)
-                    .bind(sess_id)
-                    .bind(tag)
-                    .execute(&mut *tx)
+                let bytes = raw.len()
+                    + act_inst.map_or(0, str::len)
+                    + sess_id.map_or(0, str::len)
+                    + tag.map_or(0, str::len);
+                batch
+                    .push(&mut tx, bytes, |mut row| {
+                        row.push_bind(next_seq_id())
+                            .push_bind(raw)
+                            .push_bind(now_ms)
+                            .push_bind(now_ms)
+                            .push_bind(act_inst)
+                            .push_bind(act_exec)
+                            .push_bind(act_id)
+                            .push_bind(sess_id)
+                            .push_bind(tag);
+                    })
                     .await
-                    .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
+                    .map_err(write_error)?;
             }
+            batch.flush(&mut tx).await.map_err(write_error)?;
         }
 
         // Step 10: Delete cancelled_activities via multi-column tuple IN clause.
-        if !cancelled_activities.is_empty() {
-            let tuples = vec!["(?, ?, ?)"; cancelled_activities.len()].join(", ");
+        for activities in cancelled_activities.chunks(MAX_BATCH_ROWS) {
+            let tuples = vec!["(?, ?, ?)"; activities.len()].join(", ");
             let cancel_sql = format!(
                 "DELETE FROM {} WHERE (instance_id, execution_id, activity_id) IN ({tuples})",
                 self.tables.worker_queue
             );
             let mut query = sqlx::query(sqlx::AssertSqlSafe(cancel_sql.as_str()));
-            for act in cancelled_activities {
+            for act in activities {
                 query = query
                     .bind(&act.instance)
                     .bind(act.execution_id as i64)
@@ -2623,9 +2472,12 @@ impl<P: PoolResolver> MysqlProvider<P> {
 
         // Step 11: Enqueue follow-up orchestrator_items.
         if !orchestrator_items.is_empty() {
-            let ins_oq_sql = format!(
-                "INSERT INTO {} (id, instance_id, work_item, visible_at, created_at) VALUES (?, ?, ?, ?, ?)",
-                self.tables.orchestrator_queue
+            let mut batch = InsertBatch::new(
+                format!(
+                    "INSERT INTO {} (id, instance_id, work_item, visible_at, created_at) VALUES ",
+                    self.tables.orchestrator_queue
+                ),
+                packet_limit,
             );
             for item in orchestrator_items {
                 let Some(target_instance) = MysqlProvider::extract_orchestrator_instance(item)
@@ -2642,16 +2494,18 @@ impl<P: PoolResolver> MysqlProvider<P> {
                     WorkItem::TimerFired { fire_at_ms, .. } => *fire_at_ms as i64,
                     _ => now_ms,
                 };
-                sqlx::query(sqlx::AssertSqlSafe(ins_oq_sql.as_str()))
-                    .bind(next_seq_id())
-                    .bind(target_instance)
-                    .bind(raw)
-                    .bind(visible_at)
-                    .bind(now_ms)
-                    .execute(&mut *tx)
+                batch
+                    .push(&mut tx, target_instance.len() + raw.len(), |mut row| {
+                        row.push_bind(next_seq_id())
+                            .push_bind(target_instance)
+                            .push_bind(raw)
+                            .push_bind(visible_at)
+                            .push_bind(now_ms);
+                    })
                     .await
-                    .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
+                    .map_err(write_error)?;
             }
+            batch.flush(&mut tx).await.map_err(write_error)?;
         }
 
         // Step 12: Re-verify lease did not expire during turn commit and delete lock row.
@@ -2716,6 +2570,22 @@ mod tests {
         )
         .await?;
 
+        assert_eq!(provider.table_prefix(), "dx_");
+        assert_eq!(provider.candidate_batch_size, DEFAULT_CANDIDATE_BATCH_SIZE);
+        assert_eq!(
+            provider
+                .clone()
+                .with_candidate_batch_size(0)
+                .candidate_batch_size,
+            1
+        );
+        assert_eq!(
+            provider
+                .clone()
+                .with_candidate_batch_size(128)
+                .candidate_batch_size,
+            64
+        );
         assert_eq!(provider.name(), "mysql-tidb");
         assert!(format!("{provider:?}").contains("FnPoolResolver"));
         let cloned = provider.clone();

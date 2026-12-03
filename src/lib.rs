@@ -1,3 +1,5 @@
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 //! MySQL 8.0+ and TiDB storage provider for [Duroxide](https://github.com/microsoft/duroxide).
 //!
 //! `duroxide-mysql-tidb` implements Duroxide's [`Provider`](duroxide::providers::Provider) and
@@ -55,6 +57,7 @@
 //! ```
 
 mod admin;
+mod batch;
 pub mod config;
 pub mod error;
 mod id;

@@ -13,6 +13,10 @@ pub const DEFAULT_MAX_CONNECTIONS: u32 = 16;
 /// Default candidate window fetched before attempting a compare-and-set claim.
 pub const DEFAULT_CANDIDATE_BATCH_SIZE: u32 = 8;
 
+pub(crate) fn candidate_batch_size(size: u32) -> u32 {
+    size.clamp(1, 64)
+}
+
 /// Configuration for constructing a [`crate::MysqlProvider`].
 ///
 /// Works identically against MySQL 8.0+ and TiDB endpoints.
@@ -135,7 +139,7 @@ impl MysqlProviderConfig {
     /// under contention (defaults to `8`).
     #[must_use]
     pub fn candidate_batch_size(mut self, size: u32) -> Self {
-        self.candidate_batch_size = size.clamp(1, 64);
+        self.candidate_batch_size = candidate_batch_size(size);
         self
     }
 

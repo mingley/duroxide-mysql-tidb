@@ -111,22 +111,10 @@ fn is_transient_tidb_message(message: &str) -> bool {
         || lower.contains("connection reset")
 }
 
-/// Returns `true` if `err` represents a MySQL/TiDB duplicate-key violation (`1062` / `23000`).
+/// SQLSTATE 23000 also covers NOT NULL and foreign-key violations.
 pub(crate) fn is_duplicate_key_error(err: &sqlx::Error) -> bool {
-    if let sqlx::Error::Database(db_err) = err {
-        if db_err.is_unique_violation() {
-            return true;
-        }
-        if let Some(code) = db_err.code()
-            && code == "23000"
-        {
-            return true;
-        }
-        if parse_mysql_vendor_code(db_err.as_ref()) == Some(1062) {
-            return true;
-        }
-    }
-    false
+    err.as_database_error()
+        .is_some_and(|error| error.is_unique_violation())
 }
 
 /// Returns `true` if `err` is a transient lock/conflict error suitable for fast local retry.
@@ -149,7 +137,9 @@ pub(crate) fn sqlx_error_class(err: &sqlx::Error) -> SqlErrorClass {
         | sqlx::Error::RowNotFound => SqlErrorClass::Permanent,
         sqlx::Error::Database(db_err) => {
             let state = db_err.code();
-            let vendor = parse_mysql_vendor_code(db_err.as_ref());
+            let vendor = db_err
+                .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+                .map(|e| e.number());
             classify_mysql_code(state.as_deref(), vendor, db_err.message())
         }
         other => {
@@ -157,13 +147,6 @@ pub(crate) fn sqlx_error_class(err: &sqlx::Error) -> SqlErrorClass {
             classify_mysql_code(None, None, &msg)
         }
     }
-}
-
-fn parse_mysql_vendor_code(db_err: &dyn sqlx::error::DatabaseError) -> Option<u16> {
-    // sqlx MySqlDatabaseError formats Display as `<number> (<sqlstate>): <message>`.
-    let rendered = db_err.to_string();
-    let prefix = rendered.split_whitespace().next()?;
-    prefix.parse::<u16>().ok()
 }
 
 /// Converts a `sqlx::Error` into Duroxide's [`ProviderError`] with accurate `retryable` metadata.

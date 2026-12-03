@@ -176,6 +176,10 @@ impl SharedMysqlTestFactory {
         })
     }
 
+    pub fn mysql_provider(&self) -> &MysqlProvider {
+        &self.provider
+    }
+
     pub async fn finish(self) {
         let prefix = self.prefix;
         if tokio::time::timeout(Duration::from_secs(5), self.pool.close())

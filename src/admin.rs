@@ -20,15 +20,10 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
             "SELECT instance_id FROM {} ORDER BY created_at DESC, seq_id DESC",
             self.tables.instances
         );
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
             .fetch_all(&pool)
             .await
-            .map_err(|e| sqlx_to_provider_error("list_instances", e))?;
-
-        Ok(rows
-            .into_iter()
-            .filter_map(|r| r.try_get("instance_id").ok())
-            .collect())
+            .map_err(|e| sqlx_to_provider_error("list_instances", e))
     }
 
     async fn list_instances_by_status(&self, status: &str) -> Result<Vec<String>, ProviderError> {
@@ -41,16 +36,11 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
              ORDER BY i.created_at DESC, i.seq_id DESC",
             self.tables.instances, self.tables.executions
         );
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(status)
             .fetch_all(&pool)
             .await
-            .map_err(|e| sqlx_to_provider_error("list_instances_by_status", e))?;
-
-        Ok(rows
-            .into_iter()
-            .filter_map(|r| r.try_get("instance_id").ok())
-            .collect())
+            .map_err(|e| sqlx_to_provider_error("list_instances_by_status", e))
     }
 
     async fn list_executions(&self, instance: &str) -> Result<Vec<u64>, ProviderError> {
@@ -59,20 +49,13 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
             "SELECT execution_id FROM {} WHERE instance_id = ? ORDER BY execution_id ASC",
             self.tables.executions
         );
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        let ids: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(instance)
             .fetch_all(&pool)
             .await
             .map_err(|e| sqlx_to_provider_error("list_executions", e))?;
 
-        Ok(rows
-            .into_iter()
-            .filter_map(|r| {
-                r.try_get::<i64, _>("execution_id")
-                    .ok()
-                    .map(|v| v.max(0) as u64)
-            })
-            .collect())
+        Ok(ids.into_iter().map(|id| id.max(0) as u64).collect())
     }
 
     async fn read_history_with_execution_id(
@@ -104,6 +87,7 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
     }
 
     async fn get_instance_info(&self, instance: &str) -> Result<InstanceInfo, ProviderError> {
+        let error = |e| sqlx_to_provider_error("get_instance_info", e);
         let pool = self.acquire_pool("get_instance_info")?;
         let sql = format!(
             "SELECT \
@@ -126,7 +110,7 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
             .bind(instance)
             .fetch_optional(&pool)
             .await
-            .map_err(|e| sqlx_to_provider_error("get_instance_info", e))?;
+            .map_err(error)?;
 
         let Some(row) = row else {
             return Err(ProviderError::permanent(
@@ -135,27 +119,22 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
             ));
         };
 
-        let instance_id: String = row
-            .try_get("instance_id")
-            .map_err(|e| sqlx_to_provider_error("get_instance_info", e))?;
-        let orchestration_name: String = row
-            .try_get("orchestration_name")
-            .map_err(|e| sqlx_to_provider_error("get_instance_info", e))?;
+        let instance_id: String = row.try_get("instance_id").map_err(error)?;
+        let orchestration_name: String = row.try_get("orchestration_name").map_err(error)?;
         let orchestration_version: String = row
             .try_get::<Option<String>, _>("orchestration_version")
-            .ok()
-            .flatten()
+            .map_err(error)?
             .unwrap_or_else(|| "unknown".to_string());
-        let current_execution_id: i64 = row.try_get("current_execution_id").unwrap_or(1);
-        let created_at: i64 = row.try_get("created_at").unwrap_or(0);
-        let updated_at: i64 = row.try_get("updated_at").unwrap_or(0);
-        let parent_instance_id: Option<String> = row.try_get("parent_instance_id").ok().flatten();
+        let current_execution_id: i64 = row.try_get("current_execution_id").map_err(error)?;
+        let created_at: i64 = row.try_get("created_at").map_err(error)?;
+        let updated_at: i64 = row.try_get("updated_at").map_err(error)?;
+        let parent_instance_id: Option<String> =
+            row.try_get("parent_instance_id").map_err(error)?;
         let status: String = row
             .try_get::<Option<String>, _>("status")
-            .ok()
-            .flatten()
+            .map_err(error)?
             .unwrap_or_else(|| "Unknown".to_string());
-        let output: Option<String> = row.try_get("output").ok().flatten();
+        let output: Option<String> = row.try_get("output").map_err(error)?;
 
         Ok(InstanceInfo {
             instance_id,
@@ -175,6 +154,7 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
         instance: &str,
         execution_id: u64,
     ) -> Result<ExecutionInfo, ProviderError> {
+        let error = |e| sqlx_to_provider_error("get_execution_info", e);
         let pool = self.acquire_pool("get_execution_info")?;
         let sql = format!(
             "SELECT \
@@ -196,7 +176,7 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
             .bind(execution_id as i64)
             .fetch_optional(&pool)
             .await
-            .map_err(|e| sqlx_to_provider_error("get_execution_info", e))?;
+            .map_err(error)?;
 
         let Some(row) = row else {
             return Err(ProviderError::permanent(
@@ -205,16 +185,12 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
             ));
         };
 
-        let exec_id: i64 = row
-            .try_get("execution_id")
-            .map_err(|e| sqlx_to_provider_error("get_execution_info", e))?;
-        let status: String = row
-            .try_get("status")
-            .map_err(|e| sqlx_to_provider_error("get_execution_info", e))?;
-        let output: Option<String> = row.try_get("output").ok().flatten();
-        let started_at: i64 = row.try_get("started_at").unwrap_or(0);
-        let completed_at: Option<i64> = row.try_get("completed_at").ok().flatten();
-        let event_count: i64 = row.try_get("event_count").unwrap_or(0);
+        let exec_id: i64 = row.try_get("execution_id").map_err(error)?;
+        let status: String = row.try_get("status").map_err(error)?;
+        let output: Option<String> = row.try_get("output").map_err(error)?;
+        let started_at: i64 = row.try_get("started_at").map_err(error)?;
+        let completed_at: Option<i64> = row.try_get("completed_at").map_err(error)?;
+        let event_count: i64 = row.try_get("event_count").map_err(error)?;
 
         Ok(ExecutionInfo {
             execution_id: exec_id.max(1) as u64,
@@ -233,10 +209,15 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
                 COUNT(*) AS total_instances, \
                 CAST(COALESCE(SUM(CASE WHEN e.status = 'Running' THEN 1 ELSE 0 END), 0) AS SIGNED) AS running_instances, \
                 CAST(COALESCE(SUM(CASE WHEN e.status = 'Completed' THEN 1 ELSE 0 END), 0) AS SIGNED) AS completed_instances, \
-                CAST(COALESCE(SUM(CASE WHEN e.status = 'Failed' THEN 1 ELSE 0 END), 0) AS SIGNED) AS failed_instances \
+                CAST(COALESCE(SUM(CASE WHEN e.status = 'Failed' THEN 1 ELSE 0 END), 0) AS SIGNED) AS failed_instances, \
+                (SELECT COUNT(*) FROM {}) AS total_executions, \
+                (SELECT COUNT(*) FROM {}) AS total_events \
              FROM {} i \
              LEFT JOIN {} e ON i.instance_id = e.instance_id AND i.current_execution_id = e.execution_id",
-            self.tables.instances, self.tables.executions
+            self.tables.executions,
+            self.tables.history,
+            self.tables.instances,
+            self.tables.executions
         );
 
         let row = sqlx::query(sqlx::AssertSqlSafe(inst_sql.as_str()))
@@ -244,23 +225,13 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
             .await
             .map_err(|e| sqlx_to_provider_error("get_system_metrics", e))?;
 
-        let total_instances: i64 = row.try_get("total_instances").unwrap_or(0);
-        let running_instances: i64 = row.try_get("running_instances").unwrap_or(0);
-        let completed_instances: i64 = row.try_get("completed_instances").unwrap_or(0);
-        let failed_instances: i64 = row.try_get("failed_instances").unwrap_or(0);
-
-        let total_exec_sql = format!("SELECT COUNT(*) FROM {}", self.tables.executions);
-        let total_executions: i64 =
-            sqlx::query_scalar(sqlx::AssertSqlSafe(total_exec_sql.as_str()))
-                .fetch_one(&pool)
-                .await
-                .map_err(|e| sqlx_to_provider_error("get_system_metrics", e))?;
-
-        let total_events_sql = format!("SELECT COUNT(*) FROM {}", self.tables.history);
-        let total_events: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(total_events_sql.as_str()))
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("get_system_metrics", e))?;
+        let error = |e| sqlx_to_provider_error("get_system_metrics", e);
+        let total_instances: i64 = row.try_get("total_instances").map_err(error)?;
+        let running_instances: i64 = row.try_get("running_instances").map_err(error)?;
+        let completed_instances: i64 = row.try_get("completed_instances").map_err(error)?;
+        let failed_instances: i64 = row.try_get("failed_instances").map_err(error)?;
+        let total_executions: i64 = row.try_get("total_executions").map_err(error)?;
+        let total_events: i64 = row.try_get("total_events").map_err(error)?;
 
         Ok(SystemMetrics {
             total_instances: total_instances.max(0) as u64,
@@ -274,20 +245,12 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
 
     async fn get_queue_depths(&self) -> Result<QueueDepths, ProviderError> {
         let pool = self.acquire_pool("get_queue_depths")?;
-        let oq_sql = format!(
-            "SELECT COUNT(*) FROM {} WHERE lock_token IS NULL",
-            self.tables.orchestrator_queue
+        let sql = format!(
+            "SELECT (SELECT COUNT(*) FROM {} WHERE lock_token IS NULL), \
+                    (SELECT COUNT(*) FROM {} WHERE lock_token IS NULL)",
+            self.tables.orchestrator_queue, self.tables.worker_queue
         );
-        let oq: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(oq_sql.as_str()))
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("get_queue_depths", e))?;
-
-        let wq_sql = format!(
-            "SELECT COUNT(*) FROM {} WHERE lock_token IS NULL",
-            self.tables.worker_queue
-        );
-        let wq: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(wq_sql.as_str()))
+        let (oq, wq): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .fetch_one(&pool)
             .await
             .map_err(|e| sqlx_to_provider_error("get_queue_depths", e))?;
@@ -305,16 +268,11 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
             "SELECT instance_id FROM {} WHERE parent_instance_id = ? ORDER BY seq_id ASC",
             self.tables.instances
         );
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(instance_id)
             .fetch_all(&pool)
             .await
-            .map_err(|e| sqlx_to_provider_error("list_children", e))?;
-
-        Ok(rows
-            .into_iter()
-            .filter_map(|r| r.try_get("instance_id").ok())
-            .collect())
+            .map_err(|e| sqlx_to_provider_error("list_children", e))
     }
 
     async fn get_parent_id(&self, instance_id: &str) -> Result<Option<String>, ProviderError> {
@@ -323,19 +281,15 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
             "SELECT parent_instance_id FROM {} WHERE instance_id = ?",
             self.tables.instances
         );
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        let parent: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(instance_id)
             .fetch_optional(&pool)
             .await
             .map_err(|e| sqlx_to_provider_error("get_parent_id", e))?;
 
-        match row {
-            Some(r) => Ok(r.try_get("parent_instance_id").ok().flatten()),
-            None => Err(ProviderError::permanent(
-                "get_parent_id",
-                format!("Instance {instance_id} not found"),
-            )),
-        }
+        parent.ok_or_else(|| {
+            ProviderError::permanent("get_parent_id", format!("Instance {instance_id} not found"))
+        })
     }
 
     async fn delete_instances_atomic(
@@ -393,9 +347,13 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
 
         if !force {
             for row in &found_rows {
-                let status: Option<String> = row.try_get("status").ok().flatten();
+                let status: Option<String> = row
+                    .try_get("status")
+                    .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?;
                 if status.as_deref() == Some("Running") {
-                    let inst_id: String = row.try_get("instance_id").unwrap_or_default();
+                    let inst_id: String = row
+                        .try_get("instance_id")
+                        .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?;
                     let _ = tx.rollback().await;
                     return Err(ProviderError::permanent(
                         "delete_instances_atomic",
@@ -427,8 +385,12 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
             .await
             .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?
         {
-            let orphan_id: String = orphan_row.try_get("instance_id").unwrap_or_default();
-            let parent_id: String = orphan_row.try_get("parent_instance_id").unwrap_or_default();
+            let orphan_id: String = orphan_row
+                .try_get("instance_id")
+                .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?;
+            let parent_id: String = orphan_row
+                .try_get("parent_instance_id")
+                .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?;
             let _ = tx.rollback().await;
             return Err(ProviderError::permanent(
                 "delete_instances_atomic",
@@ -584,7 +546,7 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
         sql.push_str(" ORDER BY i.created_at ASC, i.seq_id ASC LIMIT ?");
 
         let limit = filter.limit.unwrap_or(DEFAULT_BULK_LIMIT);
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()));
         if let Some(ref ids) = filter.instance_ids {
             for id in ids {
                 query = query.bind(id);
@@ -596,15 +558,10 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
         query = query.bind(limit);
 
         let pool = self.acquire_pool("delete_instance_bulk")?;
-        let rows = query
+        let roots: Vec<String> = query
             .fetch_all(&pool)
             .await
             .map_err(|e| sqlx_to_provider_error("delete_instance_bulk", e))?;
-
-        let roots: Vec<String> = rows
-            .into_iter()
-            .filter_map(|r| r.try_get("instance_id").ok())
-            .collect();
 
         let mut total = DeleteInstanceResult::default();
         for root_id in &roots {
@@ -647,7 +604,9 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
             ));
         };
 
-        let current_exec_id: i64 = inst_row.try_get("current_execution_id").unwrap_or(1);
+        let current_exec_id: i64 = inst_row
+            .try_get("current_execution_id")
+            .map_err(|e| sqlx_to_provider_error("prune_executions", e))?;
 
         // Fetch all executions ordered newest-first and select prune targets in Rust
         // (avoids MySQL's `LIMIT & IN/ALL/ANY/SOME subquery` restriction).
@@ -665,9 +624,15 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
         let keep_n = options.keep_last.unwrap_or(0) as usize;
         let mut to_prune = Vec::new();
         for (idx, row) in exec_rows.iter().enumerate() {
-            let exec_id: i64 = row.try_get("execution_id").unwrap_or(0);
-            let status: String = row.try_get("status").unwrap_or_default();
-            let completed_at: Option<i64> = row.try_get("completed_at").ok().flatten();
+            let exec_id: i64 = row
+                .try_get("execution_id")
+                .map_err(|e| sqlx_to_provider_error("prune_executions", e))?;
+            let status: String = row
+                .try_get("status")
+                .map_err(|e| sqlx_to_provider_error("prune_executions", e))?;
+            let completed_at: Option<i64> = row
+                .try_get("completed_at")
+                .map_err(|e| sqlx_to_provider_error("prune_executions", e))?;
 
             // Never prune current execution or Running executions, or within top `keep_last`.
             if exec_id == current_exec_id || status == "Running" || idx < keep_n {
@@ -686,54 +651,37 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
             to_prune.push(exec_id);
         }
 
-        if to_prune.is_empty() {
-            tx.commit()
-                .await
-                .map_err(|e| sqlx_to_provider_error("prune_executions", e))?;
-            return Ok(PruneResult {
-                instances_processed: 1,
-                ..Default::default()
-            });
+        // Delete in table order and keep every chunk inside the same transaction.
+        let mut result = PruneResult {
+            instances_processed: 1,
+            ..Default::default()
+        };
+        for (table, deleted) in [
+            (&self.tables.history, &mut result.events_deleted),
+            (&self.tables.executions, &mut result.executions_deleted),
+        ] {
+            for ids in to_prune.chunks(500) {
+                let placeholders = vec!["?"; ids.len()].join(", ");
+                let sql = format!(
+                    "DELETE FROM {table} WHERE instance_id = ? AND execution_id IN ({placeholders})"
+                );
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(instance_id);
+                for id in ids {
+                    query = query.bind(*id);
+                }
+                *deleted += query
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| sqlx_to_provider_error("prune_executions", e))?
+                    .rows_affected();
+            }
         }
-
-        let placeholders = vec!["?"; to_prune.len()].join(", ");
-        let del_hist_sql = format!(
-            "DELETE FROM {} WHERE instance_id = ? AND execution_id IN ({placeholders})",
-            self.tables.history
-        );
-        let mut hq = sqlx::query(sqlx::AssertSqlSafe(del_hist_sql.as_str())).bind(instance_id);
-        for exec_id in &to_prune {
-            hq = hq.bind(*exec_id);
-        }
-        let events_deleted = hq
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("prune_executions", e))?
-            .rows_affected();
-
-        let del_exec_sql = format!(
-            "DELETE FROM {} WHERE instance_id = ? AND execution_id IN ({placeholders})",
-            self.tables.executions
-        );
-        let mut eq = sqlx::query(sqlx::AssertSqlSafe(del_exec_sql.as_str())).bind(instance_id);
-        for exec_id in &to_prune {
-            eq = eq.bind(*exec_id);
-        }
-        let executions_deleted = eq
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("prune_executions", e))?
-            .rows_affected();
 
         tx.commit()
             .await
             .map_err(|e| sqlx_to_provider_error("prune_executions", e))?;
 
-        Ok(PruneResult {
-            instances_processed: 1,
-            executions_deleted,
-            events_deleted,
-        })
+        Ok(result)
     }
 
     async fn prune_executions_bulk(
@@ -764,7 +712,7 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
         sql.push_str(" ORDER BY i.created_at ASC, i.seq_id ASC LIMIT ?");
         let limit = filter.limit.unwrap_or(DEFAULT_BULK_LIMIT);
 
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()));
         if let Some(ref ids) = filter.instance_ids {
             for id in ids {
                 query = query.bind(id);
@@ -776,15 +724,10 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
         query = query.bind(limit);
 
         let pool = self.acquire_pool("prune_executions_bulk")?;
-        let rows = query
+        let instance_ids: Vec<String> = query
             .fetch_all(&pool)
             .await
             .map_err(|e| sqlx_to_provider_error("prune_executions_bulk", e))?;
-
-        let instance_ids: Vec<String> = rows
-            .into_iter()
-            .filter_map(|r| r.try_get("instance_id").ok())
-            .collect();
 
         let mut total = PruneResult::default();
         for inst_id in &instance_ids {

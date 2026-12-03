@@ -7,12 +7,15 @@ use std::time::Duration;
 
 use common::{IsolatedMysqlTestFactory, new_test_pool, test_database_url};
 use duroxide::provider_validations::ProviderFactory;
-use duroxide::providers::{ExecutionMetadata, Provider, WorkItem};
+use duroxide::providers::{
+    DispatcherCapabilityFilter, ExecutionMetadata, Provider, ScheduledActivityIdentifier,
+    SemverRange, TagFilter, WorkItem,
+};
 use duroxide::runtime::registry::ActivityRegistry;
 use duroxide::runtime::{self, RuntimeOptions};
 use duroxide::{
-    ActivityContext, Client, Either2, OrchestrationContext, OrchestrationRegistry,
-    OrchestrationStatus,
+    ActivityContext, Client, Either2, Event, EventKind, OrchestrationContext,
+    OrchestrationRegistry, OrchestrationStatus,
 };
 use duroxide_mysql_tidb::{MysqlProvider, MysqlProviderConfig, schema_statements};
 
@@ -415,4 +418,327 @@ async fn pool_resolver_fails_over_after_old_pool_closes() {
             .await;
     }
     pool_b.close().await;
+}
+
+async fn claim_start(provider: &dyn Provider, instance: &str) -> String {
+    provider
+        .enqueue_for_orchestrator(
+            WorkItem::StartOrchestration {
+                instance: instance.into(),
+                orchestration: "Test".into(),
+                input: String::new(),
+                version: None,
+                parent_instance: None,
+                parent_id: None,
+                parent_execution_id: None,
+                execution_id: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    provider
+        .fetch_orchestration_item(Duration::from_secs(30), Duration::ZERO, None)
+        .await
+        .unwrap()
+        .unwrap()
+        .1
+}
+
+#[tokio::test]
+async fn fanout_rolls_back_late_duplicate_then_commits_in_order_across_batches() {
+    let Some(factory) = IsolatedMysqlTestFactory::new_or_skip().await else {
+        return;
+    };
+    let provider = factory.create_provider().await;
+    let instance = "multi-batch";
+    let token = claim_start(provider.as_ref(), instance).await;
+    let history: Vec<_> = (1..=205)
+        .map(|id| {
+            Event::with_event_id(
+                id,
+                instance,
+                1,
+                None,
+                EventKind::ExternalEvent {
+                    name: id.to_string(),
+                    data: "x".repeat(1024),
+                },
+            )
+        })
+        .collect();
+    let mut duplicate = history.clone();
+    duplicate.push(history[0].clone());
+    let err = provider
+        .ack_orchestration_item(
+            &token,
+            1,
+            duplicate,
+            vec![],
+            vec![],
+            ExecutionMetadata::default(),
+            vec![],
+        )
+        .await
+        .expect_err("duplicate in final batch must roll back the entire turn");
+    assert!(!err.is_retryable());
+    assert!(
+        provider
+            .read_with_execution(instance, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let workers = (1..=205)
+        .map(|id| WorkItem::ActivityExecute {
+            instance: instance.into(),
+            execution_id: 1,
+            id,
+            name: "Echo".into(),
+            input: "y".repeat(1024),
+            session_id: None,
+            tag: None,
+        })
+        .collect();
+    let cancellations = (1..=203)
+        .map(|activity_id| ScheduledActivityIdentifier {
+            instance: instance.into(),
+            execution_id: 1,
+            activity_id,
+        })
+        .collect();
+    let messages: Vec<_> = (1..=205)
+        .map(|id| WorkItem::ExternalRaised {
+            instance: instance.into(),
+            name: id.to_string(),
+            data: "z".repeat(1024),
+        })
+        .collect();
+    provider
+        .ack_orchestration_item(
+            &token,
+            1,
+            history.clone(),
+            workers,
+            messages.clone(),
+            ExecutionMetadata {
+                orchestration_name: Some("Test".into()),
+                ..Default::default()
+            },
+            cancellations,
+        )
+        .await
+        .unwrap();
+
+    let (turn, _, _) = provider
+        .fetch_orchestration_item(Duration::from_secs(30), Duration::ZERO, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn.history, history);
+    assert_eq!(turn.messages, messages);
+    for expected in [204, 205] {
+        let (item, token, _) = provider
+            .fetch_work_item(
+                Duration::from_secs(30),
+                Duration::ZERO,
+                None,
+                &TagFilter::Any,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(item, WorkItem::ActivityExecute { id, .. } if id == expected));
+        provider.ack_work_item(&token, None).await.unwrap();
+    }
+    assert!(
+        provider
+            .fetch_work_item(
+                Duration::from_secs(30),
+                Duration::ZERO,
+                None,
+                &TagFilter::Any
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    factory.finish().await;
+}
+
+#[tokio::test]
+async fn capability_filter_distinguishes_large_version_components() {
+    let Some(factory) = IsolatedMysqlTestFactory::new_or_skip().await else {
+        return;
+    };
+    let provider = factory.create_provider().await;
+    let instance = "version-components";
+    let token = claim_start(provider.as_ref(), instance).await;
+    let pinned = semver::Version::new(1, 0, 1000);
+    provider
+        .ack_orchestration_item(
+            &token,
+            1,
+            vec![],
+            vec![],
+            vec![WorkItem::ExternalRaised {
+                instance: instance.into(),
+                name: "next".into(),
+                data: String::new(),
+            }],
+            ExecutionMetadata {
+                orchestration_name: Some("Test".into()),
+                pinned_duroxide_version: Some(pinned.clone()),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+    for (version, expect_item) in [(semver::Version::new(1, 1, 0), false), (pinned, true)] {
+        let filter = DispatcherCapabilityFilter {
+            supported_duroxide_versions: vec![SemverRange::new(version.clone(), version)],
+        };
+        let result = provider
+            .fetch_orchestration_item(Duration::from_secs(30), Duration::ZERO, Some(&filter))
+            .await
+            .unwrap();
+        assert_eq!(result.is_some(), expect_item);
+    }
+    factory.finish().await;
+}
+
+#[tokio::test]
+async fn prune_counts_across_batches_and_keeps_latest_execution() {
+    use common::SharedMysqlTestFactory;
+    use duroxide::providers::{ProviderAdmin, PruneOptions};
+
+    let Some(factory) = SharedMysqlTestFactory::new_or_skip().await else {
+        return;
+    };
+    let provider = factory.mysql_provider();
+    let instance = "prune-batches";
+    let token = claim_start(provider, instance).await;
+    provider
+        .ack_orchestration_item(
+            &token,
+            503,
+            vec![],
+            vec![],
+            vec![],
+            ExecutionMetadata {
+                orchestration_name: Some("Test".into()),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    // Seed prior completed executions directly so the test measures pruning rather
+    // than making hundreds of unrelated runtime turns.
+    let mut executions = sqlx::QueryBuilder::new(format!(
+        "INSERT INTO `{}executions` (instance_id, execution_id, status, started_at) ",
+        provider.table_prefix()
+    ));
+    executions.push_values(1_i64..503, |mut row, id| {
+        row.push_bind(instance)
+            .push_bind(id)
+            .push_bind("Completed")
+            .push_bind(0_i64);
+    });
+    executions.build().execute(provider.pool()).await.unwrap();
+    let history = format!(
+        "INSERT INTO `{0}history` (instance_id, execution_id, event_id, event_type, event_data, created_at) \
+         SELECT instance_id, execution_id, 1, 'ExternalEvent', '{{}}', 0 FROM `{0}executions` WHERE instance_id = ?",
+        provider.table_prefix()
+    );
+    sqlx::query(sqlx::AssertSqlSafe(history))
+        .bind(instance)
+        .execute(provider.pool())
+        .await
+        .unwrap();
+
+    let result = provider
+        .prune_executions(
+            instance,
+            PruneOptions {
+                keep_last: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.instances_processed, 1);
+    assert_eq!(result.executions_deleted, 501);
+    assert_eq!(result.events_deleted, 501);
+    assert_eq!(
+        provider.list_executions(instance).await.unwrap(),
+        vec![502, 503]
+    );
+    factory.finish().await;
+}
+
+#[tokio::test]
+async fn history_query_failure_rolls_back_claim_without_poisoning_instance() {
+    use common::SharedMysqlTestFactory;
+
+    let Some(factory) = SharedMysqlTestFactory::new_or_skip().await else {
+        return;
+    };
+    let provider = factory.mysql_provider();
+    let instance = "history-read-recovery";
+    let token = claim_start(provider, instance).await;
+    let next = WorkItem::ExternalRaised {
+        instance: instance.into(),
+        name: "next".into(),
+        data: String::new(),
+    };
+    provider
+        .ack_orchestration_item(
+            &token,
+            1,
+            vec![],
+            vec![],
+            vec![next.clone()],
+            ExecutionMetadata {
+                orchestration_name: Some("Test".into()),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    let prefix = provider.table_prefix();
+    let history = format!("`{prefix}history`");
+    let saved = format!("`{prefix}history_saved`");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "RENAME TABLE {history} TO {saved}"
+    )))
+    .execute(provider.pool())
+    .await
+    .unwrap();
+    let failed = provider
+        .fetch_orchestration_item(Duration::from_secs(30), Duration::ZERO, None)
+        .await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "RENAME TABLE {saved} TO {history}"
+    )))
+    .execute(provider.pool())
+    .await
+    .unwrap();
+
+    let error = failed.expect_err("unavailable history table must surface a storage error");
+    assert_eq!(error.operation, "fetch_orchestration_item");
+    let (turn, _, attempts) = provider
+        .fetch_orchestration_item(Duration::from_secs(30), Duration::ZERO, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempts, 1);
+    assert!(turn.history_error.is_none());
+    assert_eq!(turn.messages, vec![next]);
+    factory.finish().await;
 }
