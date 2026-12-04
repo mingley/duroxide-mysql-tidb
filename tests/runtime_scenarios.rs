@@ -742,3 +742,284 @@ async fn history_query_failure_rolls_back_claim_without_poisoning_instance() {
     assert_eq!(turn.messages, vec![next]);
     factory.finish().await;
 }
+
+#[tokio::test]
+async fn round_robin_pool_resolver_transparently_fails_over_dead_host() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use duroxide::providers::{ProviderAdmin, SessionFetchConfig};
+
+    let Some(url) = test_database_url() else {
+        return;
+    };
+    let live_pool = new_test_pool(&url).await;
+    let dead_pool = duroxide_mysql_tidb::MySqlPool::connect_lazy(&url).unwrap();
+    dead_pool.close().await;
+
+    let rand_id = uuid::Uuid::new_v4().simple().to_string();
+    let prefix = format!("rr_{}_", &rand_id[..12]);
+    for stmt in schema_statements(&prefix).unwrap() {
+        sqlx::query(sqlx::AssertSqlSafe(stmt.as_str()))
+            .execute(&live_pool)
+            .await
+            .unwrap();
+    }
+
+    // Alternate dead -> live so every operation starting on an even index hits the dead pool first.
+    let counter = Arc::new(AtomicUsize::new(0));
+    let dead_for_fn = dead_pool.clone();
+    let live_for_fn = live_pool.clone();
+    let counter_for_fn = Arc::clone(&counter);
+    let provider = MysqlProvider::from_pool_fn(
+        move || -> Result<duroxide_mysql_tidb::MySqlPool, &'static str> {
+            let idx = counter_for_fn.fetch_add(1, Ordering::SeqCst);
+            if idx.is_multiple_of(2) {
+                Ok(dead_for_fn.clone())
+            } else {
+                Ok(live_for_fn.clone())
+            }
+        },
+        &prefix,
+        false,
+    )
+    .await
+    .unwrap();
+
+    // Every call must transparently fail over from dead_pool to live_pool without returning Err.
+    provider.ping().await.unwrap();
+    provider.get_queue_depths().await.unwrap();
+
+    let instance = "rr-failover-1";
+    provider
+        .enqueue_for_orchestrator(
+            WorkItem::StartOrchestration {
+                instance: instance.into(),
+                orchestration: "Flow".into(),
+                input: "{}".into(),
+                version: Some("1.0.0".into()),
+                parent_instance: None,
+                parent_id: None,
+                parent_execution_id: None,
+                execution_id: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let (item, orch_token, _) = provider
+        .fetch_orchestration_item(Duration::from_secs(30), Duration::ZERO, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.instance, instance);
+    provider
+        .renew_orchestration_item_lock(&orch_token, Duration::from_secs(30))
+        .await
+        .unwrap();
+    provider
+        .ack_orchestration_item(
+            &orch_token,
+            1,
+            vec![],
+            vec![WorkItem::ActivityExecute {
+                instance: instance.into(),
+                execution_id: 1,
+                id: 1,
+                name: "Act".into(),
+                input: "hi".into(),
+                session_id: Some("sess-rr".into()),
+                tag: None,
+            }],
+            vec![],
+            ExecutionMetadata {
+                orchestration_name: Some("Flow".into()),
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    let sess_cfg = SessionFetchConfig {
+        owner_id: "worker-rr".into(),
+        lock_timeout: Duration::from_secs(30),
+    };
+    let (_work, work_token, _) = provider
+        .fetch_work_item(
+            Duration::from_secs(30),
+            Duration::ZERO,
+            Some(&sess_cfg),
+            &TagFilter::DefaultOnly,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    provider
+        .renew_work_item_lock(&work_token, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(
+        provider
+            .renew_session_lock(
+                &["worker-rr"],
+                Duration::from_secs(30),
+                Duration::from_secs(300)
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    provider.ack_work_item(&work_token, None).await.unwrap();
+    let info = provider.get_instance_info(instance).await.unwrap();
+    assert_eq!(info.instance_id, instance);
+
+    for suffix in [
+        "instance_locks",
+        "orchestrator_queue",
+        "worker_queue",
+        "sessions",
+        "kv_delta",
+        "kv_store",
+        "history",
+        "executions",
+        "instances",
+    ] {
+        let sql = format!("DROP TABLE IF EXISTS `{prefix}{suffix}`");
+        let _ = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .execute(&live_pool)
+            .await;
+    }
+    live_pool.close().await;
+}
+
+#[tokio::test]
+async fn bulk_admin_chunks_large_filters_and_empty_tag_filters_are_valid() {
+    use std::collections::HashSet;
+
+    use common::SharedMysqlTestFactory;
+    use duroxide::providers::{InstanceFilter, ProviderAdmin, PruneOptions};
+
+    let Some(factory) = SharedMysqlTestFactory::new_or_skip().await else {
+        return;
+    };
+    let provider = factory.mysql_provider();
+
+    // Empty TagFilter::Tags and TagFilter::DefaultAnd must never generate invalid `IN ()` SQL.
+    provider
+        .enqueue_for_worker(WorkItem::ActivityExecute {
+            instance: "tag-inst".into(),
+            execution_id: 1,
+            id: 1,
+            name: "Untagged".into(),
+            input: "{}".into(),
+            session_id: None,
+            tag: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        provider
+            .fetch_work_item(
+                Duration::from_secs(10),
+                Duration::ZERO,
+                None,
+                &TagFilter::Tags(HashSet::new()),
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (_, wtok, _) = provider
+        .fetch_work_item(
+            Duration::from_secs(10),
+            Duration::ZERO,
+            None,
+            &TagFilter::DefaultAnd(HashSet::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    provider.ack_work_item(&wtok, None).await.unwrap();
+
+    // Seed 505 completed instances (> MAX_IN_CLAUSE_ITEMS = 500) to exercise chunked bulk queries
+    // and chunked atomic deletion.
+    let ids: Vec<String> = (0..505).map(|i| format!("bulk-{i:04}")).collect();
+    for chunk in (0_i64..505).collect::<Vec<_>>().chunks(200) {
+        let mut inst_qb = sqlx::QueryBuilder::new(format!(
+            "INSERT INTO `{}instances` (instance_id, orchestration_name, current_execution_id, created_at, updated_at, seq_id) ",
+            provider.table_prefix()
+        ));
+        inst_qb.push_values(chunk, |mut row, &i| {
+            row.push_bind(format!("bulk-{i:04}"))
+                .push_bind("BulkFlow")
+                .push_bind(2_i64)
+                .push_bind(1_000 + i)
+                .push_bind(1_000 + i)
+                .push_bind(i + 1);
+        });
+        inst_qb.build().execute(provider.pool()).await.unwrap();
+
+        let mut exec_qb = sqlx::QueryBuilder::new(format!(
+            "INSERT INTO `{}executions` (instance_id, execution_id, status, started_at, completed_at) ",
+            provider.table_prefix()
+        ));
+        exec_qb.push_values(
+            chunk.iter().flat_map(|&i| [(i, 1_i64), (i, 2_i64)]),
+            |mut row, (i, exec_id)| {
+                row.push_bind(format!("bulk-{i:04}"))
+                    .push_bind(exec_id)
+                    .push_bind("Completed")
+                    .push_bind(1_000 + i)
+                    .push_bind(2_000 + i);
+            },
+        );
+        exec_qb.build().execute(provider.pool()).await.unwrap();
+    }
+
+    // Prune across >500 IDs (including one nonexistent ID) without failing.
+    let mut filter_ids = ids.clone();
+    filter_ids.push("bulk-missing".into());
+    let pruned = provider
+        .prune_executions_bulk(
+            InstanceFilter {
+                instance_ids: Some(filter_ids.clone()),
+                completed_before: None,
+                limit: Some(600),
+            },
+            PruneOptions {
+                keep_last: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(pruned.instances_processed, 505);
+    assert_eq!(pruned.executions_deleted, 505);
+
+    // Delete oldest 10 across chunk boundary and confirm exact oldest ordering.
+    let first_ten = provider
+        .delete_instance_bulk(InstanceFilter {
+            instance_ids: Some(filter_ids),
+            completed_before: None,
+            limit: Some(10),
+        })
+        .await
+        .unwrap();
+    assert_eq!(first_ten.instances_deleted, 10);
+    assert!(provider.get_instance_info("bulk-0000").await.is_err());
+    assert!(provider.get_instance_info("bulk-0009").await.is_err());
+    assert!(provider.get_instance_info("bulk-0010").await.is_ok());
+
+    // Delete all remaining 495 plus duplicates in one atomic multi-chunk call.
+    let mut remaining = ids[10..].to_vec();
+    remaining.extend(ids[10..20].iter().cloned());
+    let deleted = provider
+        .delete_instances_atomic(&remaining, true)
+        .await
+        .unwrap();
+    assert_eq!(deleted.instances_deleted, 495);
+    assert!(provider.list_instances().await.unwrap().is_empty());
+
+    factory.finish().await;
+}

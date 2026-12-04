@@ -1,5 +1,7 @@
 //! [`duroxide::providers::ProviderAdmin`] management, deletion, and pruning operations.
 
+use std::collections::HashSet;
+
 use duroxide::Event;
 use duroxide::providers::{
     DeleteInstanceResult, ExecutionInfo, InstanceFilter, InstanceInfo, ProviderAdmin,
@@ -8,26 +10,265 @@ use duroxide::providers::{
 use sqlx::Row;
 
 use crate::error::sqlx_to_provider_error;
-use crate::provider::{MysqlProvider, PoolResolver};
+use crate::provider::{MAX_IN_CLAUSE_ITEMS, MysqlProvider, PoolResolver, TxError};
 
 const DEFAULT_BULK_LIMIT: u32 = 1_000;
+
+impl<P: PoolResolver> MysqlProvider<P> {
+    async fn select_bulk_instance_ids(
+        &self,
+        operation: &'static str,
+        only_terminal_roots: bool,
+        filter: &InstanceFilter,
+    ) -> Result<Vec<String>, ProviderError> {
+        let limit = filter.limit.unwrap_or(DEFAULT_BULK_LIMIT);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let base_where = if only_terminal_roots {
+            "WHERE i.parent_instance_id IS NULL \
+               AND e.status IN ('Completed', 'Failed', 'ContinuedAsNew')"
+        } else {
+            "WHERE 1=1"
+        };
+
+        let Some(ref raw_ids) = filter.instance_ids else {
+            let mut sql = format!(
+                "SELECT i.instance_id \
+                 FROM {} i \
+                 LEFT JOIN {} e ON i.instance_id = e.instance_id AND i.current_execution_id = e.execution_id \
+                 {base_where}",
+                self.tables.instances, self.tables.executions
+            );
+            if filter.completed_before.is_some() {
+                sql.push_str(" AND e.completed_at < ?");
+            }
+            sql.push_str(" ORDER BY i.created_at ASC, i.seq_id ASC LIMIT ?");
+
+            return self
+                .run_read(operation, |pool| {
+                    let sql = sql.clone();
+                    async move {
+                        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql));
+                        if let Some(cb) = filter.completed_before {
+                            query = query.bind(cb as i64);
+                        }
+                        query.bind(limit).fetch_all(&pool).await
+                    }
+                })
+                .await;
+        };
+
+        if raw_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut unique_ids: Vec<&str> = raw_ids.iter().map(String::as_str).collect();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+
+        // Single chunk fast path: preserves exact DB ordering without extra Rust sort.
+        if unique_ids.len() <= MAX_IN_CLAUSE_ITEMS {
+            let placeholders = vec!["?"; unique_ids.len()].join(", ");
+            let mut sql = format!(
+                "SELECT i.instance_id \
+                 FROM {} i \
+                 LEFT JOIN {} e ON i.instance_id = e.instance_id AND i.current_execution_id = e.execution_id \
+                 {base_where} AND i.instance_id IN ({placeholders})",
+                self.tables.instances, self.tables.executions
+            );
+            if filter.completed_before.is_some() {
+                sql.push_str(" AND e.completed_at < ?");
+            }
+            sql.push_str(" ORDER BY i.created_at ASC, i.seq_id ASC LIMIT ?");
+
+            return self
+                .run_read(operation, |pool| {
+                    let sql = sql.clone();
+                    let unique_ids = &unique_ids;
+                    async move {
+                        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql));
+                        for id in unique_ids {
+                            query = query.bind(*id);
+                        }
+                        if let Some(cb) = filter.completed_before {
+                            query = query.bind(cb as i64);
+                        }
+                        query.bind(limit).fetch_all(&pool).await
+                    }
+                })
+                .await;
+        }
+
+        // Chunked path: stay well under MySQL's 65,535 bind-parameter ceiling while
+        // preserving global `(created_at ASC, seq_id ASC)` order and `limit`.
+        let mut ranked: Vec<(i64, i64, String)> = Vec::new();
+        for chunk in unique_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let mut sql = format!(
+                "SELECT i.created_at, i.seq_id, i.instance_id \
+                 FROM {} i \
+                 LEFT JOIN {} e ON i.instance_id = e.instance_id AND i.current_execution_id = e.execution_id \
+                 {base_where} AND i.instance_id IN ({placeholders})",
+                self.tables.instances, self.tables.executions
+            );
+            if filter.completed_before.is_some() {
+                sql.push_str(" AND e.completed_at < ?");
+            }
+            sql.push_str(" ORDER BY i.created_at ASC, i.seq_id ASC LIMIT ?");
+
+            let rows: Vec<(i64, i64, String)> = self
+                .run_read(operation, |pool| {
+                    let sql = sql.clone();
+                    async move {
+                        let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
+                        for id in chunk {
+                            query = query.bind(*id);
+                        }
+                        if let Some(cb) = filter.completed_before {
+                            query = query.bind(cb as i64);
+                        }
+                        query.bind(limit).fetch_all(&pool).await
+                    }
+                })
+                .await?;
+            ranked.extend(rows);
+            if ranked.len() > (limit as usize).saturating_mul(2) {
+                ranked.sort_unstable_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+                ranked.truncate(limit as usize);
+            }
+        }
+
+        ranked.sort_unstable_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+        ranked.truncate(limit as usize);
+        Ok(ranked.into_iter().map(|(_, _, id)| id).collect())
+    }
+
+    async fn prune_executions_inner(
+        &self,
+        instance_id: &str,
+        options: &PruneOptions,
+        ignore_missing: bool,
+    ) -> Result<PruneResult, ProviderError> {
+        self.run_tx("prune_executions", |mut tx| async move {
+            let inst_sql = format!(
+                "SELECT current_execution_id FROM {} WHERE instance_id = ? FOR UPDATE",
+                self.tables.instances
+            );
+            let Some(inst_row) = sqlx::query(sqlx::AssertSqlSafe(inst_sql))
+                .bind(instance_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(TxError::BeforeCommit)?
+            else {
+                let _ = tx.rollback().await;
+                if ignore_missing {
+                    return Ok(PruneResult::default());
+                }
+                return Err(TxError::Provider(ProviderError::permanent(
+                    "prune_executions",
+                    format!("Instance {instance_id} not found"),
+                )));
+            };
+
+            let current_exec_id: i64 = inst_row
+                .try_get("current_execution_id")
+                .map_err(TxError::BeforeCommit)?;
+
+            // Fetch all executions ordered newest-first and select prune targets in Rust
+            // (avoids MySQL's `LIMIT & IN/ALL/ANY/SOME subquery` restriction).
+            let execs_sql = format!(
+                "SELECT execution_id, status, completed_at FROM {} \
+                 WHERE instance_id = ? ORDER BY execution_id DESC FOR UPDATE",
+                self.tables.executions
+            );
+            let exec_rows = sqlx::query(sqlx::AssertSqlSafe(execs_sql))
+                .bind(instance_id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(TxError::BeforeCommit)?;
+
+            let keep_n = options.keep_last.unwrap_or(0) as usize;
+            let mut to_prune = Vec::new();
+            for (idx, row) in exec_rows.iter().enumerate() {
+                let exec_id: i64 = row
+                    .try_get("execution_id")
+                    .map_err(TxError::BeforeCommit)?;
+                let status: String = row.try_get("status").map_err(TxError::BeforeCommit)?;
+                let completed_at: Option<i64> = row
+                    .try_get("completed_at")
+                    .map_err(TxError::BeforeCommit)?;
+
+                // Never prune current execution or Running executions, or within top `keep_last`.
+                if exec_id == current_exec_id || status == "Running" || idx < keep_n {
+                    continue;
+                }
+
+                if let Some(cutoff) = options.completed_before {
+                    let Some(done_at) = completed_at else {
+                        continue;
+                    };
+                    if done_at >= cutoff as i64 {
+                        continue;
+                    }
+                }
+
+                to_prune.push(exec_id);
+            }
+
+            // Delete in table order and keep every chunk inside the same transaction.
+            let mut result = PruneResult {
+                instances_processed: 1,
+                ..Default::default()
+            };
+            for (table, deleted) in [
+                (&self.tables.history, &mut result.events_deleted),
+                (&self.tables.executions, &mut result.executions_deleted),
+            ] {
+                for ids in to_prune.chunks(MAX_IN_CLAUSE_ITEMS) {
+                    let placeholders = vec!["?"; ids.len()].join(", ");
+                    let sql = format!(
+                        "DELETE FROM {table} WHERE instance_id = ? AND execution_id IN ({placeholders})"
+                    );
+                    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(instance_id);
+                    for id in ids {
+                        query = query.bind(*id);
+                    }
+                    *deleted += query
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(TxError::BeforeCommit)?
+                        .rows_affected();
+                }
+            }
+
+            tx.commit().await.map_err(TxError::Commit)?;
+            Ok(result)
+        })
+        .await
+    }
+}
 
 #[async_trait::async_trait]
 impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
     async fn list_instances(&self) -> Result<Vec<String>, ProviderError> {
-        let pool = self.acquire_pool("list_instances")?;
         let sql = format!(
             "SELECT instance_id FROM {} ORDER BY created_at DESC, seq_id DESC",
             self.tables.instances
         );
-        sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
-            .fetch_all(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("list_instances", e))
+        self.run_read("list_instances", |pool| {
+            let sql = sql.clone();
+            async move {
+                sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                    .fetch_all(&pool)
+                    .await
+            }
+        })
+        .await
     }
 
     async fn list_instances_by_status(&self, status: &str) -> Result<Vec<String>, ProviderError> {
-        let pool = self.acquire_pool("list_instances_by_status")?;
         let sql = format!(
             "SELECT i.instance_id \
              FROM {} i \
@@ -36,24 +277,34 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
              ORDER BY i.created_at DESC, i.seq_id DESC",
             self.tables.instances, self.tables.executions
         );
-        sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(status)
-            .fetch_all(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("list_instances_by_status", e))
+        self.run_read("list_instances_by_status", |pool| {
+            let sql = sql.clone();
+            async move {
+                sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                    .bind(status)
+                    .fetch_all(&pool)
+                    .await
+            }
+        })
+        .await
     }
 
     async fn list_executions(&self, instance: &str) -> Result<Vec<u64>, ProviderError> {
-        let pool = self.acquire_pool("list_executions")?;
         let sql = format!(
             "SELECT execution_id FROM {} WHERE instance_id = ? ORDER BY execution_id ASC",
             self.tables.executions
         );
-        let ids: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(instance)
-            .fetch_all(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("list_executions", e))?;
+        let ids: Vec<i64> = self
+            .run_read("list_executions", |pool| {
+                let sql = sql.clone();
+                async move {
+                    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                        .bind(instance)
+                        .fetch_all(&pool)
+                        .await
+                }
+            })
+            .await?;
 
         Ok(ids.into_iter().map(|id| id.max(0) as u64).collect())
     }
@@ -72,23 +323,27 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
     }
 
     async fn latest_execution_id(&self, instance: &str) -> Result<u64, ProviderError> {
-        let pool = self.acquire_pool("latest_execution_id")?;
         let sql = format!(
             "SELECT COALESCE(MAX(execution_id), 1) AS max_exec FROM {} WHERE instance_id = ?",
             self.tables.executions
         );
-        let max_exec: i64 = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(instance)
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("latest_execution_id", e))?;
+        let max_exec: i64 = self
+            .run_read("latest_execution_id", |pool| {
+                let sql = sql.clone();
+                async move {
+                    sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
+                        .bind(instance)
+                        .fetch_one(&pool)
+                        .await
+                }
+            })
+            .await?;
 
         Ok(max_exec.max(1) as u64)
     }
 
     async fn get_instance_info(&self, instance: &str) -> Result<InstanceInfo, ProviderError> {
         let error = |e| sqlx_to_provider_error("get_instance_info", e);
-        let pool = self.acquire_pool("get_instance_info")?;
         let sql = format!(
             "SELECT \
                 i.instance_id, \
@@ -106,11 +361,17 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
             self.tables.instances, self.tables.executions
         );
 
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(instance)
-            .fetch_optional(&pool)
-            .await
-            .map_err(error)?;
+        let row = self
+            .run_read("get_instance_info", |pool| {
+                let sql = sql.clone();
+                async move {
+                    sqlx::query(sqlx::AssertSqlSafe(sql))
+                        .bind(instance)
+                        .fetch_optional(&pool)
+                        .await
+                }
+            })
+            .await?;
 
         let Some(row) = row else {
             return Err(ProviderError::permanent(
@@ -155,7 +416,6 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
         execution_id: u64,
     ) -> Result<ExecutionInfo, ProviderError> {
         let error = |e| sqlx_to_provider_error("get_execution_info", e);
-        let pool = self.acquire_pool("get_execution_info")?;
         let sql = format!(
             "SELECT \
                 e.execution_id, \
@@ -171,12 +431,18 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
             self.tables.executions, self.tables.history
         );
 
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(instance)
-            .bind(execution_id as i64)
-            .fetch_optional(&pool)
-            .await
-            .map_err(error)?;
+        let row = self
+            .run_read("get_execution_info", |pool| {
+                let sql = sql.clone();
+                async move {
+                    sqlx::query(sqlx::AssertSqlSafe(sql))
+                        .bind(instance)
+                        .bind(execution_id as i64)
+                        .fetch_optional(&pool)
+                        .await
+                }
+            })
+            .await?;
 
         let Some(row) = row else {
             return Err(ProviderError::permanent(
@@ -203,7 +469,6 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
     }
 
     async fn get_system_metrics(&self) -> Result<SystemMetrics, ProviderError> {
-        let pool = self.acquire_pool("get_system_metrics")?;
         let inst_sql = format!(
             "SELECT \
                 COUNT(*) AS total_instances, \
@@ -220,10 +485,16 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
             self.tables.executions
         );
 
-        let row = sqlx::query(sqlx::AssertSqlSafe(inst_sql.as_str()))
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("get_system_metrics", e))?;
+        let row = self
+            .run_read("get_system_metrics", |pool| {
+                let inst_sql = inst_sql.clone();
+                async move {
+                    sqlx::query(sqlx::AssertSqlSafe(inst_sql))
+                        .fetch_one(&pool)
+                        .await
+                }
+            })
+            .await?;
 
         let error = |e| sqlx_to_provider_error("get_system_metrics", e);
         let total_instances: i64 = row.try_get("total_instances").map_err(error)?;
@@ -244,16 +515,21 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
     }
 
     async fn get_queue_depths(&self) -> Result<QueueDepths, ProviderError> {
-        let pool = self.acquire_pool("get_queue_depths")?;
         let sql = format!(
             "SELECT (SELECT COUNT(*) FROM {} WHERE lock_token IS NULL), \
                     (SELECT COUNT(*) FROM {} WHERE lock_token IS NULL)",
             self.tables.orchestrator_queue, self.tables.worker_queue
         );
-        let (oq, wq): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("get_queue_depths", e))?;
+        let (oq, wq): (i64, i64) = self
+            .run_read("get_queue_depths", |pool| {
+                let sql = sql.clone();
+                async move {
+                    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                        .fetch_one(&pool)
+                        .await
+                }
+            })
+            .await?;
 
         Ok(QueueDepths {
             orchestrator_queue: oq.max(0) as usize,
@@ -263,29 +539,38 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
     }
 
     async fn list_children(&self, instance_id: &str) -> Result<Vec<String>, ProviderError> {
-        let pool = self.acquire_pool("list_children")?;
         let sql = format!(
             "SELECT instance_id FROM {} WHERE parent_instance_id = ? ORDER BY seq_id ASC",
             self.tables.instances
         );
-        sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(instance_id)
-            .fetch_all(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("list_children", e))
+        self.run_read("list_children", |pool| {
+            let sql = sql.clone();
+            async move {
+                sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                    .bind(instance_id)
+                    .fetch_all(&pool)
+                    .await
+            }
+        })
+        .await
     }
 
     async fn get_parent_id(&self, instance_id: &str) -> Result<Option<String>, ProviderError> {
-        let pool = self.acquire_pool("get_parent_id")?;
         let sql = format!(
             "SELECT parent_instance_id FROM {} WHERE instance_id = ?",
             self.tables.instances
         );
-        let parent: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(instance_id)
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("get_parent_id", e))?;
+        let parent: Option<Option<String>> = self
+            .run_read("get_parent_id", |pool| {
+                let sql = sql.clone();
+                async move {
+                    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                        .bind(instance_id)
+                        .fetch_optional(&pool)
+                        .await
+                }
+            })
+            .await?;
 
         parent.ok_or_else(|| {
             ProviderError::permanent("get_parent_id", format!("Instance {instance_id} not found"))
@@ -305,263 +590,162 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
         let mut sorted_ids: Vec<String> = ids.to_vec();
         sorted_ids.sort();
         sorted_ids.dedup();
-        let placeholders = vec!["?"; sorted_ids.len()].join(", ");
+        let id_set: HashSet<&str> = sorted_ids.iter().map(String::as_str).collect();
 
-        let pool = self.acquire_pool("delete_instances_atomic")?;
-        let mut tx = pool
-            .begin()
-            .await
-            .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?;
-
-        // Lock Order Step 1: Lock matching instance_locks rows FIRST.
-        let lock_il_sql = format!(
-            "SELECT instance_id FROM {} WHERE instance_id IN ({placeholders}) ORDER BY instance_id ASC FOR UPDATE",
-            self.tables.instance_locks
-        );
-        let mut lock_il_query = sqlx::query(sqlx::AssertSqlSafe(lock_il_sql.as_str()));
-        for id in &sorted_ids {
-            lock_il_query = lock_il_query.bind(id);
-        }
-        lock_il_query
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?;
-
-        // Lock matching instances rows and verify existence + status inside the transaction.
-        let check_sql = format!(
-            "SELECT i.instance_id, e.status \
-             FROM {} i \
-             LEFT JOIN {} e ON i.instance_id = e.instance_id AND i.current_execution_id = e.execution_id \
-             WHERE i.instance_id IN ({placeholders}) \
-             ORDER BY i.instance_id ASC FOR UPDATE",
-            self.tables.instances, self.tables.executions
-        );
-        let mut check_query = sqlx::query(sqlx::AssertSqlSafe(check_sql.as_str()));
-        for id in &sorted_ids {
-            check_query = check_query.bind(id);
-        }
-        let found_rows = check_query
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?;
-
-        if !force {
-            for row in &found_rows {
-                let status: Option<String> = row
-                    .try_get("status")
-                    .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?;
-                if status.as_deref() == Some("Running") {
-                    let inst_id: String = row
-                        .try_get("instance_id")
-                        .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?;
-                    let _ = tx.rollback().await;
-                    return Err(ProviderError::permanent(
-                        "delete_instances_atomic",
-                        format!(
-                            "Instance {inst_id} is still running. Use force=true to delete anyway, or cancel first."
-                        ),
-                    ));
+        self.run_tx("delete_instances_atomic", |mut tx| {
+            let sorted_ids = &sorted_ids;
+            let id_set = &id_set;
+            async move {
+                // Lock Order Step 1: Lock matching instance_locks rows FIRST in bounded chunks.
+                for chunk in sorted_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
+                    let placeholders = vec!["?"; chunk.len()].join(", ");
+                    let lock_il_sql = format!(
+                        "SELECT instance_id FROM {} WHERE instance_id IN ({placeholders}) ORDER BY instance_id ASC FOR UPDATE",
+                        self.tables.instance_locks
+                    );
+                    let mut lock_il_query = sqlx::query(sqlx::AssertSqlSafe(lock_il_sql));
+                    for id in chunk {
+                        lock_il_query = lock_il_query.bind(id);
+                    }
+                    lock_il_query
+                        .fetch_all(&mut *tx)
+                        .await
+                        .map_err(TxError::BeforeCommit)?;
                 }
+
+                // Lock matching instances rows and verify existence + status inside the transaction.
+                let mut instances_deleted = 0u64;
+                for chunk in sorted_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
+                    let placeholders = vec!["?"; chunk.len()].join(", ");
+                    let check_sql = format!(
+                        "SELECT i.instance_id, e.status \
+                         FROM {} i \
+                         LEFT JOIN {} e ON i.instance_id = e.instance_id AND i.current_execution_id = e.execution_id \
+                         WHERE i.instance_id IN ({placeholders}) \
+                         ORDER BY i.instance_id ASC FOR UPDATE",
+                        self.tables.instances, self.tables.executions
+                    );
+                    let mut check_query = sqlx::query(sqlx::AssertSqlSafe(check_sql));
+                    for id in chunk {
+                        check_query = check_query.bind(id);
+                    }
+                    let found_rows = check_query
+                        .fetch_all(&mut *tx)
+                        .await
+                        .map_err(TxError::BeforeCommit)?;
+
+                    if !force {
+                        for row in &found_rows {
+                            let status: Option<String> =
+                                row.try_get("status").map_err(TxError::BeforeCommit)?;
+                            if status.as_deref() == Some("Running") {
+                                let inst_id: String = row
+                                    .try_get("instance_id")
+                                    .map_err(TxError::BeforeCommit)?;
+                                let _ = tx.rollback().await;
+                                return Err(TxError::Provider(ProviderError::permanent(
+                                    "delete_instances_atomic",
+                                    format!(
+                                        "Instance {inst_id} is still running. Use force=true to delete anyway, or cancel first."
+                                    ),
+                                )));
+                            }
+                        }
+                    }
+                    instances_deleted += found_rows.len() as u64;
+                }
+
+                // Orphan check inside transaction to prevent TOCTOU child creation races.
+                // Check membership in Rust so placeholder count stays bounded even on huge trees.
+                for chunk in sorted_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
+                    let placeholders = vec!["?"; chunk.len()].join(", ");
+                    let orphan_sql = format!(
+                        "SELECT instance_id, parent_instance_id FROM {} \
+                         WHERE parent_instance_id IN ({placeholders}) \
+                         ORDER BY instance_id ASC FOR UPDATE",
+                        self.tables.instances
+                    );
+                    let mut orphan_query = sqlx::query(sqlx::AssertSqlSafe(orphan_sql));
+                    for id in chunk {
+                        orphan_query = orphan_query.bind(id);
+                    }
+                    let child_rows = orphan_query
+                        .fetch_all(&mut *tx)
+                        .await
+                        .map_err(TxError::BeforeCommit)?;
+                    for row in child_rows {
+                        let child_id: String =
+                            row.try_get("instance_id").map_err(TxError::BeforeCommit)?;
+                        if !id_set.contains(child_id.as_str()) {
+                            let parent_id: String = row
+                                .try_get("parent_instance_id")
+                                .map_err(TxError::BeforeCommit)?;
+                            let _ = tx.rollback().await;
+                            return Err(TxError::Provider(ProviderError::permanent(
+                                "delete_instances_atomic",
+                                format!(
+                                    "Cannot delete: instance {parent_id} has child {child_id} created after tree traversal."
+                                ),
+                            )));
+                        }
+                    }
+                }
+
+                let mut result = DeleteInstanceResult {
+                    instances_deleted,
+                    ..Default::default()
+                };
+
+                let mut ignored_locks = 0u64;
+                let mut oq_deleted = 0u64;
+                let mut wq_deleted = 0u64;
+                let mut ignored_kvs = 0u64;
+                let mut ignored_kvd = 0u64;
+                let mut ignored_inst = 0u64;
+
+                // Delete instance_locks first so any concurrent in-flight ack fails its lock check.
+                for (table, counter) in [
+                    (&self.tables.instance_locks, &mut ignored_locks),
+                    (&self.tables.orchestrator_queue, &mut oq_deleted),
+                    (&self.tables.worker_queue, &mut wq_deleted),
+                    (&self.tables.history, &mut result.events_deleted),
+                    (&self.tables.executions, &mut result.executions_deleted),
+                    (&self.tables.kv_store, &mut ignored_kvs),
+                    (&self.tables.kv_delta, &mut ignored_kvd),
+                    (&self.tables.instances, &mut ignored_inst),
+                ] {
+                    for chunk in sorted_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
+                        let placeholders = vec!["?"; chunk.len()].join(", ");
+                        let del_sql = format!(
+                            "DELETE FROM {table} WHERE instance_id IN ({placeholders})"
+                        );
+                        let mut q = sqlx::query(sqlx::AssertSqlSafe(del_sql));
+                        for id in chunk {
+                            q = q.bind(id);
+                        }
+                        *counter += q
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(TxError::BeforeCommit)?
+                            .rows_affected();
+                    }
+                }
+                result.queue_messages_deleted = oq_deleted + wq_deleted;
+
+                tx.commit().await.map_err(TxError::Commit)?;
+                Ok(result)
             }
-        }
-
-        // Orphan check inside transaction to prevent TOCTOU child creation races.
-        let orphan_sql = format!(
-            "SELECT instance_id, parent_instance_id FROM {} \
-             WHERE parent_instance_id IN ({placeholders}) \
-               AND instance_id NOT IN ({placeholders}) \
-             LIMIT 1 FOR UPDATE",
-            self.tables.instances
-        );
-        let mut orphan_query = sqlx::query(sqlx::AssertSqlSafe(orphan_sql.as_str()));
-        for id in &sorted_ids {
-            orphan_query = orphan_query.bind(id);
-        }
-        for id in &sorted_ids {
-            orphan_query = orphan_query.bind(id);
-        }
-        if let Some(orphan_row) = orphan_query
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?
-        {
-            let orphan_id: String = orphan_row
-                .try_get("instance_id")
-                .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?;
-            let parent_id: String = orphan_row
-                .try_get("parent_instance_id")
-                .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?;
-            let _ = tx.rollback().await;
-            return Err(ProviderError::permanent(
-                "delete_instances_atomic",
-                format!(
-                    "Cannot delete: instance {parent_id} has child {orphan_id} created after tree traversal."
-                ),
-            ));
-        }
-
-        let mut result = DeleteInstanceResult {
-            instances_deleted: found_rows.len() as u64,
-            ..Default::default()
-        };
-
-        // Delete instance_locks first so any concurrent in-flight ack fails its lock check.
-        let del_locks_sql = format!(
-            "DELETE FROM {} WHERE instance_id IN ({placeholders})",
-            self.tables.instance_locks
-        );
-        let mut q = sqlx::query(sqlx::AssertSqlSafe(del_locks_sql.as_str()));
-        for id in &sorted_ids {
-            q = q.bind(id);
-        }
-        q.execute(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?;
-
-        let del_oq_sql = format!(
-            "DELETE FROM {} WHERE instance_id IN ({placeholders})",
-            self.tables.orchestrator_queue
-        );
-        let mut q = sqlx::query(sqlx::AssertSqlSafe(del_oq_sql.as_str()));
-        for id in &sorted_ids {
-            q = q.bind(id);
-        }
-        let oq_deleted = q
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?
-            .rows_affected();
-
-        let del_wq_sql = format!(
-            "DELETE FROM {} WHERE instance_id IN ({placeholders})",
-            self.tables.worker_queue
-        );
-        let mut q = sqlx::query(sqlx::AssertSqlSafe(del_wq_sql.as_str()));
-        for id in &sorted_ids {
-            q = q.bind(id);
-        }
-        let wq_deleted = q
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?
-            .rows_affected();
-        result.queue_messages_deleted = oq_deleted + wq_deleted;
-
-        let del_hist_sql = format!(
-            "DELETE FROM {} WHERE instance_id IN ({placeholders})",
-            self.tables.history
-        );
-        let mut q = sqlx::query(sqlx::AssertSqlSafe(del_hist_sql.as_str()));
-        for id in &sorted_ids {
-            q = q.bind(id);
-        }
-        result.events_deleted = q
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?
-            .rows_affected();
-
-        let del_exec_sql = format!(
-            "DELETE FROM {} WHERE instance_id IN ({placeholders})",
-            self.tables.executions
-        );
-        let mut q = sqlx::query(sqlx::AssertSqlSafe(del_exec_sql.as_str()));
-        for id in &sorted_ids {
-            q = q.bind(id);
-        }
-        result.executions_deleted = q
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?
-            .rows_affected();
-
-        let del_kvs_sql = format!(
-            "DELETE FROM {} WHERE instance_id IN ({placeholders})",
-            self.tables.kv_store
-        );
-        let mut q = sqlx::query(sqlx::AssertSqlSafe(del_kvs_sql.as_str()));
-        for id in &sorted_ids {
-            q = q.bind(id);
-        }
-        q.execute(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?;
-
-        let del_kvd_sql = format!(
-            "DELETE FROM {} WHERE instance_id IN ({placeholders})",
-            self.tables.kv_delta
-        );
-        let mut q = sqlx::query(sqlx::AssertSqlSafe(del_kvd_sql.as_str()));
-        for id in &sorted_ids {
-            q = q.bind(id);
-        }
-        q.execute(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?;
-
-        let del_inst_sql = format!(
-            "DELETE FROM {} WHERE instance_id IN ({placeholders})",
-            self.tables.instances
-        );
-        let mut q = sqlx::query(sqlx::AssertSqlSafe(del_inst_sql.as_str()));
-        for id in &sorted_ids {
-            q = q.bind(id);
-        }
-        q.execute(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?;
-
-        tx.commit()
-            .await
-            .map_err(|e| sqlx_to_provider_error("delete_instances_atomic", e))?;
-
-        Ok(result)
+        })
+        .await
     }
 
     async fn delete_instance_bulk(
         &self,
         filter: InstanceFilter,
     ) -> Result<DeleteInstanceResult, ProviderError> {
-        let mut sql = format!(
-            "SELECT i.instance_id \
-             FROM {} i \
-             LEFT JOIN {} e ON i.instance_id = e.instance_id AND i.current_execution_id = e.execution_id \
-             WHERE i.parent_instance_id IS NULL \
-               AND e.status IN ('Completed', 'Failed', 'ContinuedAsNew')",
-            self.tables.instances, self.tables.executions
-        );
-
-        if let Some(ref ids) = filter.instance_ids {
-            if ids.is_empty() {
-                return Ok(DeleteInstanceResult::default());
-            }
-            let placeholders = vec!["?"; ids.len()].join(", ");
-            sql.push_str(&format!(" AND i.instance_id IN ({placeholders})"));
-        }
-
-        if filter.completed_before.is_some() {
-            sql.push_str(" AND e.completed_at < ?");
-        }
-
-        sql.push_str(" ORDER BY i.created_at ASC, i.seq_id ASC LIMIT ?");
-
-        let limit = filter.limit.unwrap_or(DEFAULT_BULK_LIMIT);
-        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()));
-        if let Some(ref ids) = filter.instance_ids {
-            for id in ids {
-                query = query.bind(id);
-            }
-        }
-        if let Some(cb) = filter.completed_before {
-            query = query.bind(cb as i64);
-        }
-        query = query.bind(limit);
-
-        let pool = self.acquire_pool("delete_instance_bulk")?;
-        let roots: Vec<String> = query
-            .fetch_all(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("delete_instance_bulk", e))?;
+        let roots = self
+            .select_bulk_instance_ids("delete_instance_bulk", true, &filter)
+            .await?;
 
         let mut total = DeleteInstanceResult::default();
         for root_id in &roots {
@@ -581,107 +765,8 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
         instance_id: &str,
         options: PruneOptions,
     ) -> Result<PruneResult, ProviderError> {
-        let pool = self.acquire_pool("prune_executions")?;
-        let mut tx = pool
-            .begin()
+        self.prune_executions_inner(instance_id, &options, false)
             .await
-            .map_err(|e| sqlx_to_provider_error("prune_executions", e))?;
-
-        let inst_sql = format!(
-            "SELECT current_execution_id FROM {} WHERE instance_id = ? FOR UPDATE",
-            self.tables.instances
-        );
-        let Some(inst_row) = sqlx::query(sqlx::AssertSqlSafe(inst_sql.as_str()))
-            .bind(instance_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("prune_executions", e))?
-        else {
-            let _ = tx.rollback().await;
-            return Err(ProviderError::permanent(
-                "prune_executions",
-                format!("Instance {instance_id} not found"),
-            ));
-        };
-
-        let current_exec_id: i64 = inst_row
-            .try_get("current_execution_id")
-            .map_err(|e| sqlx_to_provider_error("prune_executions", e))?;
-
-        // Fetch all executions ordered newest-first and select prune targets in Rust
-        // (avoids MySQL's `LIMIT & IN/ALL/ANY/SOME subquery` restriction).
-        let execs_sql = format!(
-            "SELECT execution_id, status, completed_at FROM {} \
-             WHERE instance_id = ? ORDER BY execution_id DESC FOR UPDATE",
-            self.tables.executions
-        );
-        let exec_rows = sqlx::query(sqlx::AssertSqlSafe(execs_sql.as_str()))
-            .bind(instance_id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("prune_executions", e))?;
-
-        let keep_n = options.keep_last.unwrap_or(0) as usize;
-        let mut to_prune = Vec::new();
-        for (idx, row) in exec_rows.iter().enumerate() {
-            let exec_id: i64 = row
-                .try_get("execution_id")
-                .map_err(|e| sqlx_to_provider_error("prune_executions", e))?;
-            let status: String = row
-                .try_get("status")
-                .map_err(|e| sqlx_to_provider_error("prune_executions", e))?;
-            let completed_at: Option<i64> = row
-                .try_get("completed_at")
-                .map_err(|e| sqlx_to_provider_error("prune_executions", e))?;
-
-            // Never prune current execution or Running executions, or within top `keep_last`.
-            if exec_id == current_exec_id || status == "Running" || idx < keep_n {
-                continue;
-            }
-
-            if let Some(cutoff) = options.completed_before {
-                let Some(done_at) = completed_at else {
-                    continue;
-                };
-                if done_at >= cutoff as i64 {
-                    continue;
-                }
-            }
-
-            to_prune.push(exec_id);
-        }
-
-        // Delete in table order and keep every chunk inside the same transaction.
-        let mut result = PruneResult {
-            instances_processed: 1,
-            ..Default::default()
-        };
-        for (table, deleted) in [
-            (&self.tables.history, &mut result.events_deleted),
-            (&self.tables.executions, &mut result.executions_deleted),
-        ] {
-            for ids in to_prune.chunks(500) {
-                let placeholders = vec!["?"; ids.len()].join(", ");
-                let sql = format!(
-                    "DELETE FROM {table} WHERE instance_id = ? AND execution_id IN ({placeholders})"
-                );
-                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(instance_id);
-                for id in ids {
-                    query = query.bind(*id);
-                }
-                *deleted += query
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| sqlx_to_provider_error("prune_executions", e))?
-                    .rows_affected();
-            }
-        }
-
-        tx.commit()
-            .await
-            .map_err(|e| sqlx_to_provider_error("prune_executions", e))?;
-
-        Ok(result)
     }
 
     async fn prune_executions_bulk(
@@ -689,49 +774,13 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
         filter: InstanceFilter,
         options: PruneOptions,
     ) -> Result<PruneResult, ProviderError> {
-        let mut sql = format!(
-            "SELECT i.instance_id \
-             FROM {} i \
-             LEFT JOIN {} e ON i.instance_id = e.instance_id AND i.current_execution_id = e.execution_id \
-             WHERE 1=1",
-            self.tables.instances, self.tables.executions
-        );
-
-        if let Some(ref ids) = filter.instance_ids {
-            if ids.is_empty() {
-                return Ok(PruneResult::default());
-            }
-            let placeholders = vec!["?"; ids.len()].join(", ");
-            sql.push_str(&format!(" AND i.instance_id IN ({placeholders})"));
-        }
-
-        if filter.completed_before.is_some() {
-            sql.push_str(" AND e.completed_at < ?");
-        }
-
-        sql.push_str(" ORDER BY i.created_at ASC, i.seq_id ASC LIMIT ?");
-        let limit = filter.limit.unwrap_or(DEFAULT_BULK_LIMIT);
-
-        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()));
-        if let Some(ref ids) = filter.instance_ids {
-            for id in ids {
-                query = query.bind(id);
-            }
-        }
-        if let Some(cb) = filter.completed_before {
-            query = query.bind(cb as i64);
-        }
-        query = query.bind(limit);
-
-        let pool = self.acquire_pool("prune_executions_bulk")?;
-        let instance_ids: Vec<String> = query
-            .fetch_all(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("prune_executions_bulk", e))?;
+        let instance_ids = self
+            .select_bulk_instance_ids("prune_executions_bulk", false, &filter)
+            .await?;
 
         let mut total = PruneResult::default();
         for inst_id in &instance_ids {
-            let sub = self.prune_executions(inst_id, options.clone()).await?;
+            let sub = self.prune_executions_inner(inst_id, &options, true).await?;
             total.instances_processed += sub.instances_processed;
             total.executions_deleted += sub.executions_deleted;
             total.events_deleted += sub.events_deleted;

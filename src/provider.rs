@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,12 +19,27 @@ use tracing::{debug, warn};
 use crate::batch::{InsertBatch, MAX_BATCH_ROWS, packet_limit};
 use crate::config::{DEFAULT_CANDIDATE_BATCH_SIZE, MysqlProviderConfig};
 use crate::error::{
-    InitError, is_duplicate_key_error, is_transient_conflict, sqlx_to_provider_error,
+    InitError, is_candidate_contention, is_dropped_connection_error, is_duplicate_key_error,
+    is_pool_failover_error, is_pre_dispatch_pool_error, is_tx_abort_conflict,
+    sqlx_to_provider_error,
 };
 use crate::id::{next_seq_id, now_millis, offset_millis, timestamp_after};
 use crate::schema::{SchemaNames, run_migrations};
 
 const MAX_TX_RETRIES: usize = 4;
+const MAX_POOL_FAILOVER_ATTEMPTS: usize = 3;
+pub(crate) const MAX_IN_CLAUSE_ITEMS: usize = 500;
+
+pub(crate) enum TxError {
+    /// Failed before `tx.commit()` — MySQL/TiDB guarantees the transaction rolled back.
+    BeforeCommit(sqlx::Error),
+    /// Failed during `tx.commit()` — retry only on explicit server-aborted conflicts.
+    Commit(sqlx::Error),
+    /// Primary-key collision on a freshly generated queue sequence ID.
+    QueueIdCollision(sqlx::Error),
+    /// Non-SQL provider error returned directly to the caller without retrying.
+    Provider(ProviderError),
+}
 
 enum StoredHistory {
     Events(Vec<Event>),
@@ -41,11 +57,23 @@ pub trait PoolResolver: Send + Sync + 'static {
     /// Returning `Err` surfaces as a retryable [`ProviderError`] so the Duroxide runtime backs off
     /// and retries once a healthy pool becomes available.
     fn resolve_pool(&self) -> Result<MySqlPool, String>;
+
+    /// Returns whether subsequent calls to [`resolve_pool`](Self::resolve_pool) may yield a
+    /// different pool (for example, round-robin across hosts or a freshly swapped pool).
+    ///
+    /// Defaults to `true` for custom resolvers and `false` for a static [`MySqlPool`].
+    fn supports_failover(&self) -> bool {
+        true
+    }
 }
 
 impl PoolResolver for MySqlPool {
     fn resolve_pool(&self) -> Result<MySqlPool, String> {
         Ok(self.clone())
+    }
+
+    fn supports_failover(&self) -> bool {
+        false
     }
 }
 
@@ -136,6 +164,7 @@ impl MysqlProvider<MySqlPool> {
             .acquire_timeout(config.acquire_timeout)
             .idle_timeout(config.idle_timeout)
             .max_lifetime(config.max_lifetime)
+            .test_before_acquire(config.test_before_acquire)
             .after_connect(move |conn, _meta| {
                 Box::pin(async move {
                     if set_rc {
@@ -301,10 +330,291 @@ impl<P: PoolResolver> MysqlProvider<P> {
         self.pool.resolve_pool()
     }
 
+    /// Verifies database connectivity (`SELECT 1`), using [`PoolResolver`] failover if configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProviderError`] if no reachable backend answers the ping.
+    pub async fn ping(&self) -> Result<(), ProviderError> {
+        self.run_read("ping", |pool| async move {
+            sqlx::query_scalar::<_, i32>("SELECT 1")
+                .fetch_one(&pool)
+                .await
+                .map(|_| ())
+        })
+        .await
+    }
+
     pub(crate) fn acquire_pool(&self, operation: &str) -> Result<MySqlPool, ProviderError> {
         self.pool
             .resolve_pool()
             .map_err(|err| ProviderError::retryable(operation, err))
+    }
+
+    fn same_pool(a: &MySqlPool, b: &MySqlPool) -> bool {
+        Arc::ptr_eq(&a.connect_options(), &b.connect_options())
+    }
+
+    /// Asks the [`PoolResolver`] for a different pool after a pool/host error.
+    /// Returns `None` for static single-pool providers or when the resolver returns the same pool.
+    fn next_failover_pool(
+        &self,
+        operation: &'static str,
+        failed: &MySqlPool,
+        err: &sqlx::Error,
+    ) -> Option<MySqlPool> {
+        if !self.pool.supports_failover() {
+            return None;
+        }
+        match self.pool.resolve_pool() {
+            Ok(candidate) if !Self::same_pool(failed, &candidate) => {
+                debug!(
+                    operation,
+                    error = %err,
+                    "Failing over to another pool from PoolResolver"
+                );
+                Some(candidate)
+            }
+            _ => None,
+        }
+    }
+
+    /// Opens a transaction with transparent multi-pool failover on dead/draining hosts and one
+    /// same-pool retry if an established idle connection was dropped by the server/proxy.
+    async fn begin_tx(
+        &self,
+        operation: &'static str,
+    ) -> Result<Transaction<'static, MySql>, ProviderError> {
+        let mut pool = self.acquire_pool(operation)?;
+        let mut failover_attempts = 0usize;
+        let mut dropped_retry_used = false;
+        let mut conflict_attempts = 0usize;
+
+        loop {
+            match pool.begin().await {
+                Ok(tx) => return Ok(tx),
+                Err(err)
+                    if is_pool_failover_error(&err)
+                        && failover_attempts + 1 < MAX_POOL_FAILOVER_ATTEMPTS =>
+                {
+                    if let Some(next) = self.next_failover_pool(operation, &pool, &err) {
+                        failover_attempts += 1;
+                        pool = next;
+                        continue;
+                    }
+                    if is_dropped_connection_error(&err) && !dropped_retry_used {
+                        dropped_retry_used = true;
+                        debug!(operation, error = %err, "Retrying transaction start after dropped connection");
+                        continue;
+                    }
+                    return Err(sqlx_to_provider_error(operation, err));
+                }
+                Err(err)
+                    if is_tx_abort_conflict(&err) && conflict_attempts + 1 < MAX_TX_RETRIES =>
+                {
+                    conflict_attempts += 1;
+                    let backoff_ms = 5 * (conflict_attempts as u64);
+                    debug!(
+                        operation,
+                        attempt = conflict_attempts,
+                        backoff_ms,
+                        error = %err,
+                        "Retrying transaction start after transient database error"
+                    );
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    if let Ok(fresh) = self.pool.resolve_pool() {
+                        pool = fresh;
+                    }
+                }
+                Err(err) => return Err(sqlx_to_provider_error(operation, err)),
+            }
+        }
+    }
+
+    /// Executes an idempotent read or single-statement operation with multi-pool failover and
+    /// short-backoff retries on transient server-aborted conflicts.
+    pub(crate) async fn run_read<T, F, Fut>(
+        &self,
+        operation: &'static str,
+        mut op: F,
+    ) -> Result<T, ProviderError>
+    where
+        F: FnMut(MySqlPool) -> Fut,
+        Fut: Future<Output = Result<T, sqlx::Error>>,
+    {
+        let mut pool = self.acquire_pool(operation)?;
+        let mut failover_attempts = 0usize;
+        let mut dropped_retry_used = false;
+        let mut conflict_attempts = 0usize;
+
+        loop {
+            match op(pool.clone()).await {
+                Ok(val) => return Ok(val),
+                Err(err)
+                    if is_pool_failover_error(&err)
+                        && failover_attempts + 1 < MAX_POOL_FAILOVER_ATTEMPTS =>
+                {
+                    if let Some(next) = self.next_failover_pool(operation, &pool, &err) {
+                        failover_attempts += 1;
+                        pool = next;
+                        continue;
+                    }
+                    if is_dropped_connection_error(&err) && !dropped_retry_used {
+                        dropped_retry_used = true;
+                        debug!(operation, error = %err, "Retrying operation after dropped connection");
+                        continue;
+                    }
+                    return Err(sqlx_to_provider_error(operation, err));
+                }
+                Err(err)
+                    if is_tx_abort_conflict(&err) && conflict_attempts + 1 < MAX_TX_RETRIES =>
+                {
+                    conflict_attempts += 1;
+                    let backoff_ms = 5 * (conflict_attempts as u64);
+                    debug!(
+                        operation,
+                        attempt = conflict_attempts,
+                        backoff_ms,
+                        error = %err,
+                        "Retrying operation after transient database error"
+                    );
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    if let Ok(fresh) = self.pool.resolve_pool() {
+                        pool = fresh;
+                    }
+                }
+                Err(err) => return Err(sqlx_to_provider_error(operation, err)),
+            }
+        }
+    }
+
+    /// Executes a transactional operation with pre-commit pool failover and server-aborted
+    /// conflict / queue-ID collision retries. Ambiguous transport errors during `tx.commit()`
+    /// are never retried locally and surface as retryable [`ProviderError`]s.
+    pub(crate) async fn run_tx<T, F, Fut>(
+        &self,
+        operation: &'static str,
+        mut op: F,
+    ) -> Result<T, ProviderError>
+    where
+        F: FnMut(Transaction<'static, MySql>) -> Fut,
+        Fut: Future<Output = Result<T, TxError>>,
+    {
+        let mut pool = self.acquire_pool(operation)?;
+        let mut failover_attempts = 0usize;
+        let mut dropped_retry_used = false;
+        let mut conflict_attempts = 0usize;
+
+        loop {
+            let tx = match pool.begin().await {
+                Ok(tx) => tx,
+                Err(err)
+                    if is_pool_failover_error(&err)
+                        && failover_attempts + 1 < MAX_POOL_FAILOVER_ATTEMPTS =>
+                {
+                    if let Some(next) = self.next_failover_pool(operation, &pool, &err) {
+                        failover_attempts += 1;
+                        pool = next;
+                        continue;
+                    }
+                    if is_dropped_connection_error(&err) && !dropped_retry_used {
+                        dropped_retry_used = true;
+                        debug!(operation, error = %err, "Retrying transaction start after dropped connection");
+                        continue;
+                    }
+                    return Err(sqlx_to_provider_error(operation, err));
+                }
+                Err(err)
+                    if is_tx_abort_conflict(&err) && conflict_attempts + 1 < MAX_TX_RETRIES =>
+                {
+                    conflict_attempts += 1;
+                    let backoff_ms = 2 * (conflict_attempts as u64);
+                    debug!(
+                        operation,
+                        attempt = conflict_attempts,
+                        backoff_ms,
+                        error = %err,
+                        "Retrying transaction start after transient database conflict"
+                    );
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    if let Ok(fresh) = self.pool.resolve_pool() {
+                        pool = fresh;
+                    }
+                    continue;
+                }
+                Err(err) => return Err(sqlx_to_provider_error(operation, err)),
+            };
+
+            match op(tx).await {
+                Ok(val) => return Ok(val),
+                Err(TxError::Provider(err)) => return Err(err),
+                Err(TxError::QueueIdCollision(err)) => {
+                    if conflict_attempts + 1 < MAX_TX_RETRIES {
+                        conflict_attempts += 1;
+                        debug!(
+                            operation,
+                            attempt = conflict_attempts,
+                            "Retrying transaction after queue sequence ID collision"
+                        );
+                        tokio::time::sleep(Duration::from_millis(conflict_attempts as u64)).await;
+                        continue;
+                    }
+                    return Err(ProviderError::retryable(operation, err.to_string()));
+                }
+                Err(TxError::BeforeCommit(err)) => {
+                    if is_pool_failover_error(&err)
+                        && failover_attempts + 1 < MAX_POOL_FAILOVER_ATTEMPTS
+                    {
+                        if let Some(next) = self.next_failover_pool(operation, &pool, &err) {
+                            failover_attempts += 1;
+                            pool = next;
+                            continue;
+                        }
+                        if is_dropped_connection_error(&err) && !dropped_retry_used {
+                            dropped_retry_used = true;
+                            debug!(operation, error = %err, "Retrying transaction after pre-commit dropped connection");
+                            continue;
+                        }
+                    }
+                    if is_tx_abort_conflict(&err) && conflict_attempts + 1 < MAX_TX_RETRIES {
+                        conflict_attempts += 1;
+                        let backoff_ms = 2 * (conflict_attempts as u64);
+                        debug!(
+                            operation,
+                            attempt = conflict_attempts,
+                            backoff_ms,
+                            error = %err,
+                            "Retrying transaction after transient database conflict"
+                        );
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        if let Ok(fresh) = self.pool.resolve_pool() {
+                            pool = fresh;
+                        }
+                        continue;
+                    }
+                    return Err(sqlx_to_provider_error(operation, err));
+                }
+                Err(TxError::Commit(err)) => {
+                    if is_tx_abort_conflict(&err) && conflict_attempts + 1 < MAX_TX_RETRIES {
+                        conflict_attempts += 1;
+                        let backoff_ms = 2 * (conflict_attempts as u64);
+                        debug!(
+                            operation,
+                            attempt = conflict_attempts,
+                            backoff_ms,
+                            error = %err,
+                            "Retrying transaction after commit conflict"
+                        );
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        if let Ok(fresh) = self.pool.resolve_pool() {
+                            pool = fresh;
+                        }
+                        continue;
+                    }
+                    return Err(sqlx_to_provider_error(operation, err));
+                }
+            }
+        }
     }
 
     fn generate_lock_token() -> String {
@@ -349,11 +659,15 @@ impl<P: PoolResolver> MysqlProvider<P> {
     fn build_tag_clause(filter: &TagFilter) -> (String, Vec<String>) {
         match filter {
             TagFilter::DefaultOnly => ("q.tag IS NULL".to_string(), Vec::new()),
+            TagFilter::Tags(set) if set.is_empty() => ("1=0".to_string(), Vec::new()),
             TagFilter::Tags(set) => {
                 let mut tags: Vec<String> = set.iter().cloned().collect();
                 tags.sort();
                 let placeholders = vec!["?"; tags.len()].join(", ");
                 (format!("q.tag IN ({placeholders})"), tags)
+            }
+            TagFilter::DefaultAnd(set) if set.is_empty() => {
+                ("q.tag IS NULL".to_string(), Vec::new())
             }
             TagFilter::DefaultAnd(set) => {
                 let mut tags: Vec<String> = set.iter().cloned().collect();
@@ -473,16 +787,17 @@ impl<P: PoolResolver> MysqlProvider<P> {
         execution_id: u64,
         events: &[Event],
         packet_limit: u64,
-    ) -> Result<(), ProviderError> {
+        operation: &'static str,
+    ) -> Result<(), TxError> {
         if events.is_empty() {
             return Ok(());
         }
         for event in events {
             if event.event_id() == 0 {
-                return Err(ProviderError::permanent(
+                return Err(TxError::Provider(ProviderError::permanent(
                     "append_history",
                     "event_id must be set by runtime (got 0)",
-                ));
+                )));
             }
         }
 
@@ -496,22 +811,22 @@ impl<P: PoolResolver> MysqlProvider<P> {
         );
         let write_error = |err| {
             if is_duplicate_key_error(&err) {
-                ProviderError::permanent(
-                    "ack_orchestration_item",
+                TxError::Provider(ProviderError::permanent(
+                    operation,
                     format!("Duplicate event_id: {err}"),
-                )
+                ))
             } else {
-                sqlx_to_provider_error("ack_orchestration_item", err)
+                TxError::BeforeCommit(err)
             }
         };
 
         for event in events {
             let event_type = Self::event_type_name(&event.kind);
             let event_data = serde_json::to_string(event).map_err(|e| {
-                ProviderError::permanent(
+                TxError::Provider(ProviderError::permanent(
                     "append_history",
                     format!("Event serialization error: {e}"),
-                )
+                ))
             })?;
             batch
                 .push(
@@ -538,22 +853,28 @@ impl<P: PoolResolver> MysqlProvider<P> {
         lock_timeout: Duration,
         version_range: Option<&SemverRange>,
     ) -> Result<Option<(OrchestrationItem, String, u32)>, ProviderError> {
-        let pool = self.acquire_pool("fetch_orchestration_item")?;
-        let mut tx = pool
-            .begin()
-            .await
-            .map_err(|e| sqlx_to_provider_error("fetch_orchestration_item", e))?;
+        let mut tx = self.begin_tx("fetch_orchestration_item").await?;
 
         // 1. Lock Order Step 1: Acquire/steal instance_locks row FIRST.
         let select_lock_sql = format!(
             "SELECT locked_until FROM {} WHERE instance_id = ? FOR UPDATE",
             self.tables.instance_locks
         );
-        let existing_lock = sqlx::query(sqlx::AssertSqlSafe(select_lock_sql.as_str()))
+        let existing_lock = match sqlx::query(sqlx::AssertSqlSafe(select_lock_sql.as_str()))
             .bind(instance_id)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|e| sqlx_to_provider_error("fetch_orchestration_item", e))?;
+        {
+            Ok(row) => row,
+            Err(e) if is_candidate_contention(&e) => {
+                let _ = tx.rollback().await;
+                return Ok(None);
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(sqlx_to_provider_error("fetch_orchestration_item", e));
+            }
+        };
 
         let now_ms = now_millis();
         let lock_token = Self::generate_lock_token();
@@ -571,14 +892,24 @@ impl<P: PoolResolver> MysqlProvider<P> {
                 "UPDATE {} SET lock_token = ?, locked_until = ?, locked_at = ? WHERE instance_id = ?",
                 self.tables.instance_locks
             );
-            sqlx::query(sqlx::AssertSqlSafe(steal_sql.as_str()))
+            match sqlx::query(sqlx::AssertSqlSafe(steal_sql.as_str()))
                 .bind(&lock_token)
                 .bind(locked_until)
                 .bind(now_ms)
                 .bind(instance_id)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| sqlx_to_provider_error("fetch_orchestration_item", e))?;
+            {
+                Ok(_) => {}
+                Err(e) if is_candidate_contention(&e) => {
+                    let _ = tx.rollback().await;
+                    return Ok(None);
+                }
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    return Err(sqlx_to_provider_error("fetch_orchestration_item", e));
+                }
+            }
         } else {
             let insert_lock_sql = format!(
                 "INSERT INTO {} (instance_id, lock_token, locked_until, locked_at) VALUES (?, ?, ?, ?)",
@@ -593,7 +924,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
                 .await
             {
                 Ok(_) => {}
-                Err(e) if is_duplicate_key_error(&e) || is_transient_conflict(&e) => {
+                Err(e) if is_duplicate_key_error(&e) || is_candidate_contention(&e) => {
                     let _ = tx.rollback().await;
                     return Ok(None);
                 }
@@ -642,14 +973,24 @@ impl<P: PoolResolver> MysqlProvider<P> {
              WHERE instance_id = ? AND visible_at <= ?",
             self.tables.orchestrator_queue
         );
-        let tagged = sqlx::query(sqlx::AssertSqlSafe(tag_msgs_sql.as_str()))
+        let tagged = match sqlx::query(sqlx::AssertSqlSafe(tag_msgs_sql.as_str()))
             .bind(&lock_token)
             .bind(locked_until)
             .bind(instance_id)
             .bind(now_ms)
             .execute(&mut *tx)
             .await
-            .map_err(|e| sqlx_to_provider_error("fetch_orchestration_item", e))?;
+        {
+            Ok(res) => res,
+            Err(e) if is_candidate_contention(&e) => {
+                let _ = tx.rollback().await;
+                return Ok(None);
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(sqlx_to_provider_error("fetch_orchestration_item", e));
+            }
+        };
 
         if tagged.rows_affected() == 0 {
             let _ = tx.rollback().await;
@@ -676,11 +1017,20 @@ impl<P: PoolResolver> MysqlProvider<P> {
         let mut work_items: Vec<WorkItem> = Vec::with_capacity(msg_rows.len());
         for row in &msg_rows {
             let error = |e| sqlx_to_provider_error("fetch_orchestration_item", e);
+            let msg_id: i64 = row.try_get("id").map_err(error)?;
             let attempts: i64 = row.try_get("attempt_count").map_err(error)?;
             max_attempt_count = max_attempt_count.max(attempts.max(0) as u32);
             let raw: String = row.try_get("work_item").map_err(error)?;
-            if let Ok(parsed) = serde_json::from_str::<WorkItem>(&raw) {
-                work_items.push(parsed);
+            match serde_json::from_str::<WorkItem>(&raw) {
+                Ok(parsed) => work_items.push(parsed),
+                Err(e) => {
+                    warn!(
+                        instance = %instance_id,
+                        message_id = msg_id,
+                        error = %e,
+                        "Skipping malformed work item in orchestrator queue"
+                    );
+                }
             }
         }
 
@@ -769,6 +1119,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
                 )
             } else if let Some(message) = history_error {
                 // No metadata or start message identifies the handler. Preserve the queue.
+                let _ = tx.rollback().await;
                 return Err(ProviderError::permanent(
                     "fetch_orchestration_item",
                     message,
@@ -853,9 +1204,8 @@ impl<P: PoolResolver> MysqlProvider<P> {
     async fn lock_orchestration_lease(
         &self,
         tx: &mut Transaction<'_, MySql>,
-        operation: &'static str,
         token: &str,
-    ) -> Result<Option<(String, i64)>, ProviderError> {
+    ) -> Result<Option<(String, i64)>, sqlx::Error> {
         let sql = format!(
             "SELECT l.instance_id, l.locked_until FROM {locks} l FORCE INDEX (PRIMARY) \
              WHERE l.instance_id = (SELECT t.instance_id FROM {locks} t WHERE t.lock_token = ? LIMIT 1) \
@@ -867,7 +1217,6 @@ impl<P: PoolResolver> MysqlProvider<P> {
             .bind(token)
             .fetch_optional(&mut **tx)
             .await
-            .map_err(|e| sqlx_to_provider_error(operation, e))
     }
 
     async fn try_claim_worker_candidate(
@@ -877,11 +1226,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
         lock_timeout: Duration,
         session_cfg: Option<&SessionFetchConfig>,
     ) -> Result<Option<(WorkItem, String, u32)>, ProviderError> {
-        let pool = self.acquire_pool("fetch_work_item")?;
-        let mut tx = pool
-            .begin()
-            .await
-            .map_err(|e| sqlx_to_provider_error("fetch_work_item", e))?;
+        let mut tx = self.begin_tx("fetch_work_item").await?;
 
         let now_ms = now_millis();
 
@@ -896,11 +1241,21 @@ impl<P: PoolResolver> MysqlProvider<P> {
                 "SELECT worker_id, locked_until FROM {} WHERE session_id = ? FOR UPDATE",
                 self.tables.sessions
             );
-            let existing_sess = sqlx::query(sqlx::AssertSqlSafe(select_sess_sql.as_str()))
+            let existing_sess = match sqlx::query(sqlx::AssertSqlSafe(select_sess_sql.as_str()))
                 .bind(sid)
                 .fetch_optional(&mut *tx)
                 .await
-                .map_err(|e| sqlx_to_provider_error("fetch_work_item", e))?;
+            {
+                Ok(row) => row,
+                Err(e) if is_candidate_contention(&e) => {
+                    let _ = tx.rollback().await;
+                    return Ok(None);
+                }
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    return Err(sqlx_to_provider_error("fetch_work_item", e));
+                }
+            };
 
             if let Some(srow) = existing_sess {
                 let owner: String = srow
@@ -917,14 +1272,24 @@ impl<P: PoolResolver> MysqlProvider<P> {
                     "UPDATE {} SET worker_id = ?, locked_until = ?, last_activity_at = GREATEST(last_activity_at, ?) WHERE session_id = ?",
                     self.tables.sessions
                 );
-                sqlx::query(sqlx::AssertSqlSafe(update_sess_sql.as_str()))
+                match sqlx::query(sqlx::AssertSqlSafe(update_sess_sql.as_str()))
                     .bind(&cfg.owner_id)
                     .bind(session_locked_until)
                     .bind(now_ms)
                     .bind(sid)
                     .execute(&mut *tx)
                     .await
-                    .map_err(|e| sqlx_to_provider_error("fetch_work_item", e))?;
+                {
+                    Ok(_) => {}
+                    Err(e) if is_candidate_contention(&e) => {
+                        let _ = tx.rollback().await;
+                        return Ok(None);
+                    }
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        return Err(sqlx_to_provider_error("fetch_work_item", e));
+                    }
+                }
             } else {
                 let insert_sess_sql = format!(
                     "INSERT INTO {} (session_id, worker_id, locked_until, last_activity_at) VALUES (?, ?, ?, ?)",
@@ -939,7 +1304,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
                     .await
                 {
                     Ok(_) => {}
-                    Err(e) if is_duplicate_key_error(&e) || is_transient_conflict(&e) => {
+                    Err(e) if is_duplicate_key_error(&e) || is_candidate_contention(&e) => {
                         let _ = tx.rollback().await;
                         return Ok(None);
                     }
@@ -970,7 +1335,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
             .await
         {
             Ok(res) => res,
-            Err(e) if is_transient_conflict(&e) => {
+            Err(e) if is_candidate_contention(&e) => {
                 let _ = tx.rollback().await;
                 return Ok(None);
             }
@@ -1029,35 +1394,34 @@ impl<P: PoolResolver> MysqlProvider<P> {
     /// Best-effort bump of `sessions.last_activity_at` after a session-bound worker ack or
     /// lock renewal. Samples a fresh timestamp after the preceding `worker_queue` write so
     /// slow commits cannot back-date activity, keeps updates monotonic with `GREATEST`, and
-    /// retries transient conflicts before logging a warning.
-    async fn touch_session_activity(&self, pool: &MySqlPool, session_id: &str) {
+    /// retries transient conflicts / pool failovers before logging a warning.
+    async fn touch_session_activity(&self, session_id: &str) {
         let sess_sql = format!(
             "UPDATE {} SET last_activity_at = GREATEST(last_activity_at, ?) \
              WHERE session_id = ? AND locked_until > ?",
             self.tables.sessions
         );
-        for attempt in 0..MAX_TX_RETRIES {
-            let activity_ms = now_millis();
-            match sqlx::query(sqlx::AssertSqlSafe(sess_sql.as_str()))
-                .bind(activity_ms)
-                .bind(session_id)
-                .bind(activity_ms)
-                .execute(pool)
-                .await
-            {
-                Ok(_) => return,
-                Err(e) if is_transient_conflict(&e) && attempt + 1 < MAX_TX_RETRIES => {
-                    tokio::time::sleep(Duration::from_millis(5 * (attempt as u64 + 1))).await;
+        if let Err(err) = self
+            .run_read("touch_session_activity", |pool| {
+                let sess_sql = sess_sql.clone();
+                async move {
+                    let activity_ms = now_millis();
+                    sqlx::query(sqlx::AssertSqlSafe(sess_sql))
+                        .bind(activity_ms)
+                        .bind(session_id)
+                        .bind(activity_ms)
+                        .execute(&pool)
+                        .await
+                        .map(|_| ())
                 }
-                Err(e) => {
-                    warn!(
-                        session_id = %session_id,
-                        error = %e,
-                        "Best-effort session last_activity_at update failed"
-                    );
-                    return;
-                }
-            }
+            })
+            .await
+        {
+            warn!(
+                session_id = %session_id,
+                error = %err,
+                "Best-effort session last_activity_at update failed"
+            );
         }
     }
 }
@@ -1088,8 +1452,6 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
             None
         };
 
-        let pool = self.acquire_pool("fetch_orchestration_item")?;
-        let now_ms = now_millis();
         let batch_limit = self.candidate_batch_size;
 
         // Fetch distinct candidate instances ordered by their earliest visible message id.
@@ -1115,19 +1477,25 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
                 self.tables.instances,
                 self.tables.executions
             );
-            sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
-                .bind(now_ms)
-                .bind(now_ms)
-                .bind(range.min.major)
-                .bind(range.min.minor)
-                .bind(range.min.patch)
-                .bind(range.max.major)
-                .bind(range.max.minor)
-                .bind(range.max.patch)
-                .bind(batch_limit)
-                .fetch_all(&pool)
-                .await
-                .map_err(|e| sqlx_to_provider_error("fetch_orchestration_item", e))?
+            self.run_read("fetch_orchestration_item", |pool| {
+                let sql = sql.clone();
+                async move {
+                    let now_ms = now_millis();
+                    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                        .bind(now_ms)
+                        .bind(now_ms)
+                        .bind(range.min.major)
+                        .bind(range.min.minor)
+                        .bind(range.min.patch)
+                        .bind(range.max.major)
+                        .bind(range.max.minor)
+                        .bind(range.max.patch)
+                        .bind(batch_limit)
+                        .fetch_all(&pool)
+                        .await
+                }
+            })
+            .await?
         } else {
             let sql = format!(
                 "SELECT q.instance_id, MIN(q.id) AS min_id \
@@ -1140,13 +1508,19 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
                  LIMIT ?",
                 self.tables.orchestrator_queue, self.tables.instance_locks
             );
-            sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
-                .bind(now_ms)
-                .bind(now_ms)
-                .bind(batch_limit)
-                .fetch_all(&pool)
-                .await
-                .map_err(|e| sqlx_to_provider_error("fetch_orchestration_item", e))?
+            self.run_read("fetch_orchestration_item", |pool| {
+                let sql = sql.clone();
+                async move {
+                    let now_ms = now_millis();
+                    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                        .bind(now_ms)
+                        .bind(now_ms)
+                        .bind(batch_limit)
+                        .fetch_all(&pool)
+                        .await
+                }
+            })
+            .await?
         };
 
         for candidate in candidates {
@@ -1171,37 +1545,19 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         metadata: ExecutionMetadata,
         cancelled_activities: Vec<ScheduledActivityIdentifier>,
     ) -> Result<(), ProviderError> {
-        for attempt in 0..MAX_TX_RETRIES {
-            let res = self
-                .ack_orchestration_item_once(
-                    lock_token,
-                    execution_id,
-                    &history_delta,
-                    &worker_items,
-                    &orchestrator_items,
-                    &metadata,
-                    &cancelled_activities,
-                )
-                .await;
-            match res {
-                Ok(()) => return Ok(()),
-                Err(e) if e.is_retryable() && attempt + 1 < MAX_TX_RETRIES => {
-                    let backoff_ms = 2 * (attempt as u64 + 1);
-                    debug!(
-                        operation = "ack_orchestration_item",
-                        attempt = attempt + 1,
-                        backoff_ms,
-                        "Retrying orchestration acknowledgement"
-                    );
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Err(ProviderError::retryable(
-            "ack_orchestration_item",
-            "Transient database conflict persisted across retries",
-        ))
+        self.run_tx("ack_orchestration_item", |tx| {
+            self.ack_orchestration_item_once(
+                tx,
+                lock_token,
+                execution_id,
+                &history_delta,
+                &worker_items,
+                &orchestrator_items,
+                &metadata,
+                &cancelled_activities,
+            )
+        })
+        .await
     }
 
     async fn abandon_orchestration_item(
@@ -1210,108 +1566,104 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         delay: Option<Duration>,
         ignore_attempt: bool,
     ) -> Result<(), ProviderError> {
-        let pool = self.acquire_pool("abandon_orchestration_item")?;
-        let mut tx = pool
-            .begin()
-            .await
-            .map_err(|e| sqlx_to_provider_error("abandon_orchestration_item", e))?;
+        self.run_tx("abandon_orchestration_item", |mut tx| async move {
+            let Some((instance_id, _)) = self
+                .lock_orchestration_lease(&mut tx, lock_token)
+                .await
+                .map_err(TxError::BeforeCommit)?
+            else {
+                let _ = tx.rollback().await;
+                return Err(TxError::Provider(ProviderError::permanent(
+                    "abandon_orchestration_item",
+                    "Invalid lock token",
+                )));
+            };
 
-        let Some((instance_id, _)) = self
-            .lock_orchestration_lease(&mut tx, "abandon_orchestration_item", lock_token)
-            .await?
-        else {
-            return Err(ProviderError::permanent(
-                "abandon_orchestration_item",
-                "Invalid lock token",
-            ));
-        };
-
-        // Step 2: Update only the orchestrator_queue rows tagged by this fetch, releasing their lock_token.
-        match (ignore_attempt, delay) {
-            (true, Some(d)) => {
-                let visible_at = timestamp_after(d);
-                let sql = format!(
-                    "UPDATE {} SET lock_token = NULL, locked_until = NULL, visible_at = ?, \
-                     attempt_count = IF(attempt_count > 0, attempt_count - 1, 0) \
-                     WHERE instance_id = ? AND lock_token = ?",
-                    self.tables.orchestrator_queue
-                );
-                sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-                    .bind(visible_at)
-                    .bind(&instance_id)
-                    .bind(lock_token)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| sqlx_to_provider_error("abandon_orchestration_item", e))?;
+            // Step 2: Update only the orchestrator_queue rows tagged by this fetch, releasing their lock_token.
+            match (ignore_attempt, delay) {
+                (true, Some(d)) => {
+                    let visible_at = timestamp_after(d);
+                    let sql = format!(
+                        "UPDATE {} SET lock_token = NULL, locked_until = NULL, visible_at = ?, \
+                         attempt_count = IF(attempt_count > 0, attempt_count - 1, 0) \
+                         WHERE instance_id = ? AND lock_token = ?",
+                        self.tables.orchestrator_queue
+                    );
+                    sqlx::query(sqlx::AssertSqlSafe(sql))
+                        .bind(visible_at)
+                        .bind(&instance_id)
+                        .bind(lock_token)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(TxError::BeforeCommit)?;
+                }
+                (true, None) => {
+                    let sql = format!(
+                        "UPDATE {} SET lock_token = NULL, locked_until = NULL, \
+                         attempt_count = IF(attempt_count > 0, attempt_count - 1, 0) \
+                         WHERE instance_id = ? AND lock_token = ?",
+                        self.tables.orchestrator_queue
+                    );
+                    sqlx::query(sqlx::AssertSqlSafe(sql))
+                        .bind(&instance_id)
+                        .bind(lock_token)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(TxError::BeforeCommit)?;
+                }
+                (false, Some(d)) => {
+                    let visible_at = timestamp_after(d);
+                    let sql = format!(
+                        "UPDATE {} SET lock_token = NULL, locked_until = NULL, visible_at = ? \
+                         WHERE instance_id = ? AND lock_token = ?",
+                        self.tables.orchestrator_queue
+                    );
+                    sqlx::query(sqlx::AssertSqlSafe(sql))
+                        .bind(visible_at)
+                        .bind(&instance_id)
+                        .bind(lock_token)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(TxError::BeforeCommit)?;
+                }
+                (false, None) => {
+                    let sql = format!(
+                        "UPDATE {} SET lock_token = NULL, locked_until = NULL \
+                         WHERE instance_id = ? AND lock_token = ?",
+                        self.tables.orchestrator_queue
+                    );
+                    sqlx::query(sqlx::AssertSqlSafe(sql))
+                        .bind(&instance_id)
+                        .bind(lock_token)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(TxError::BeforeCommit)?;
+                }
             }
-            (true, None) => {
-                let sql = format!(
-                    "UPDATE {} SET lock_token = NULL, locked_until = NULL, \
-                     attempt_count = IF(attempt_count > 0, attempt_count - 1, 0) \
-                     WHERE instance_id = ? AND lock_token = ?",
-                    self.tables.orchestrator_queue
-                );
-                sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-                    .bind(&instance_id)
-                    .bind(lock_token)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| sqlx_to_provider_error("abandon_orchestration_item", e))?;
+
+            let del_lock_sql = format!(
+                "DELETE FROM {} WHERE instance_id = ? AND lock_token = ?",
+                self.tables.instance_locks
+            );
+            let removed = sqlx::query(sqlx::AssertSqlSafe(del_lock_sql))
+                .bind(&instance_id)
+                .bind(lock_token)
+                .execute(&mut *tx)
+                .await
+                .map_err(TxError::BeforeCommit)?;
+
+            if removed.rows_affected() == 0 {
+                let _ = tx.rollback().await;
+                return Err(TxError::Provider(ProviderError::permanent(
+                    "abandon_orchestration_item",
+                    "Invalid lock token",
+                )));
             }
-            (false, Some(d)) => {
-                let visible_at = timestamp_after(d);
-                let sql = format!(
-                    "UPDATE {} SET lock_token = NULL, locked_until = NULL, visible_at = ? \
-                     WHERE instance_id = ? AND lock_token = ?",
-                    self.tables.orchestrator_queue
-                );
-                sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-                    .bind(visible_at)
-                    .bind(&instance_id)
-                    .bind(lock_token)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| sqlx_to_provider_error("abandon_orchestration_item", e))?;
-            }
-            (false, None) => {
-                let sql = format!(
-                    "UPDATE {} SET lock_token = NULL, locked_until = NULL \
-                     WHERE instance_id = ? AND lock_token = ?",
-                    self.tables.orchestrator_queue
-                );
-                sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-                    .bind(&instance_id)
-                    .bind(lock_token)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| sqlx_to_provider_error("abandon_orchestration_item", e))?;
-            }
-        }
 
-        let del_lock_sql = format!(
-            "DELETE FROM {} WHERE instance_id = ? AND lock_token = ?",
-            self.tables.instance_locks
-        );
-        let removed = sqlx::query(sqlx::AssertSqlSafe(del_lock_sql.as_str()))
-            .bind(&instance_id)
-            .bind(lock_token)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("abandon_orchestration_item", e))?;
-
-        if removed.rows_affected() == 0 {
-            let _ = tx.rollback().await;
-            return Err(ProviderError::permanent(
-                "abandon_orchestration_item",
-                "Invalid lock token",
-            ));
-        }
-
-        tx.commit()
-            .await
-            .map_err(|e| sqlx_to_provider_error("abandon_orchestration_item", e))?;
-
-        Ok(())
+            tx.commit().await.map_err(TxError::Commit)?;
+            Ok(())
+        })
+        .await
     }
 
     async fn renew_orchestration_item_lock(
@@ -1319,84 +1671,85 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         token: &str,
         extend_for: Duration,
     ) -> Result<(), ProviderError> {
-        let pool = self.acquire_pool("renew_orchestration_item_lock")?;
-        let mut tx = pool
-            .begin()
-            .await
-            .map_err(|e| sqlx_to_provider_error("renew_orchestration_item_lock", e))?;
+        self.run_tx("renew_orchestration_item_lock", |mut tx| async move {
+            let Some((instance_id, current_until)) = self
+                .lock_orchestration_lease(&mut tx, token)
+                .await
+                .map_err(TxError::BeforeCommit)?
+            else {
+                let _ = tx.rollback().await;
+                return Err(TxError::Provider(ProviderError::permanent(
+                    "renew_orchestration_item_lock",
+                    "Lock token invalid, expired, or already acked",
+                )));
+            };
+            let now_ms = now_millis();
+            if current_until <= now_ms {
+                let _ = tx.rollback().await;
+                return Err(TxError::Provider(ProviderError::permanent(
+                    "renew_orchestration_item_lock",
+                    "Lock token invalid, expired, or already acked",
+                )));
+            }
 
-        let Some((instance_id, current_until)) = self
-            .lock_orchestration_lease(&mut tx, "renew_orchestration_item_lock", token)
-            .await?
-        else {
-            return Err(ProviderError::permanent(
-                "renew_orchestration_item_lock",
-                "Lock token invalid, expired, or already acked",
-            ));
-        };
-        let now_ms = now_millis();
-        if current_until <= now_ms {
-            let _ = tx.rollback().await;
-            return Err(ProviderError::permanent(
-                "renew_orchestration_item_lock",
-                "Lock token invalid, expired, or already acked",
-            ));
-        }
+            // Never shorten an existing lease.
+            let new_until = current_until.max(offset_millis(now_ms, extend_for));
 
-        // Never shorten an existing lease.
-        let new_until = current_until.max(offset_millis(now_ms, extend_for));
+            let update_il_sql = format!(
+                "UPDATE {} SET locked_until = ? WHERE instance_id = ? AND lock_token = ?",
+                self.tables.instance_locks
+            );
+            let updated = sqlx::query(sqlx::AssertSqlSafe(update_il_sql))
+                .bind(new_until)
+                .bind(&instance_id)
+                .bind(token)
+                .execute(&mut *tx)
+                .await
+                .map_err(TxError::BeforeCommit)?;
 
-        let update_il_sql = format!(
-            "UPDATE {} SET locked_until = ? WHERE instance_id = ? AND lock_token = ?",
-            self.tables.instance_locks
-        );
-        let updated = sqlx::query(sqlx::AssertSqlSafe(update_il_sql.as_str()))
-            .bind(new_until)
-            .bind(&instance_id)
-            .bind(token)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("renew_orchestration_item_lock", e))?;
+            if updated.rows_affected() == 0 {
+                let _ = tx.rollback().await;
+                return Err(TxError::Provider(ProviderError::permanent(
+                    "renew_orchestration_item_lock",
+                    "Lock token invalid, expired, or already acked",
+                )));
+            }
 
-        if updated.rows_affected() == 0 {
-            let _ = tx.rollback().await;
-            return Err(ProviderError::permanent(
-                "renew_orchestration_item_lock",
-                "Lock token invalid, expired, or already acked",
-            ));
-        }
+            // Step 2: Extend matching orchestrator_queue rows SECOND.
+            let update_oq_sql = format!(
+                "UPDATE {} SET locked_until = ? WHERE instance_id = ? AND lock_token = ?",
+                self.tables.orchestrator_queue
+            );
+            sqlx::query(sqlx::AssertSqlSafe(update_oq_sql))
+                .bind(new_until)
+                .bind(&instance_id)
+                .bind(token)
+                .execute(&mut *tx)
+                .await
+                .map_err(TxError::BeforeCommit)?;
 
-        // Step 2: Extend matching orchestrator_queue rows SECOND.
-        let update_oq_sql = format!(
-            "UPDATE {} SET locked_until = ? WHERE instance_id = ? AND lock_token = ?",
-            self.tables.orchestrator_queue
-        );
-        sqlx::query(sqlx::AssertSqlSafe(update_oq_sql.as_str()))
-            .bind(new_until)
-            .bind(&instance_id)
-            .bind(token)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("renew_orchestration_item_lock", e))?;
-
-        tx.commit()
-            .await
-            .map_err(|e| sqlx_to_provider_error("renew_orchestration_item_lock", e))?;
-
-        Ok(())
+            tx.commit().await.map_err(TxError::Commit)?;
+            Ok(())
+        })
+        .await
     }
 
     async fn read(&self, instance: &str) -> Result<Vec<Event>, ProviderError> {
-        let pool = self.acquire_pool("read")?;
         let exec_sql = format!(
             "SELECT COALESCE(MAX(execution_id), 1) FROM {} WHERE instance_id = ?",
             self.tables.executions
         );
-        let exec_id: i64 = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(exec_sql.as_str()))
-            .bind(instance)
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("read", e))?;
+        let exec_id: i64 = self
+            .run_read("read", |pool| {
+                let exec_sql = exec_sql.clone();
+                async move {
+                    sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(exec_sql))
+                        .bind(instance)
+                        .fetch_one(&pool)
+                        .await
+                }
+            })
+            .await?;
 
         self.read_with_execution(instance, exec_id.max(1) as u64)
             .await
@@ -1407,26 +1760,25 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         instance: &str,
         execution_id: u64,
     ) -> Result<Vec<Event>, ProviderError> {
-        let pool = self.acquire_pool("read_with_execution")?;
         let sql = format!(
             "SELECT event_data FROM {} WHERE instance_id = ? AND execution_id = ? ORDER BY event_id ASC",
             self.tables.history
         );
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(instance)
-            .bind(execution_id as i64)
-            .fetch_all(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("read_with_execution", e))?;
+        let rows: Vec<String> = self
+            .run_read("read_with_execution", |pool| {
+                let sql = sql.clone();
+                async move {
+                    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                        .bind(instance)
+                        .bind(execution_id as i64)
+                        .fetch_all(&pool)
+                        .await
+                }
+            })
+            .await?;
 
         let mut events = Vec::with_capacity(rows.len());
-        for row in rows {
-            let raw: String = row.try_get("event_data").map_err(|e| {
-                ProviderError::permanent(
-                    "read_with_execution",
-                    format!("Failed to read event_data: {e}"),
-                )
-            })?;
+        for raw in rows {
             let event: Event = serde_json::from_str(&raw).map_err(|e| {
                 ProviderError::permanent(
                     "read_with_execution",
@@ -1444,22 +1796,26 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         execution_id: u64,
         new_events: Vec<Event>,
     ) -> Result<(), ProviderError> {
-        let pool = self.acquire_pool("append_with_execution")?;
-        let mut tx = pool
-            .begin()
-            .await
-            .map_err(|e| sqlx_to_provider_error("append_with_execution", e))?;
-
-        let packet_limit = packet_limit(&mut tx, new_events.len())
-            .await
-            .map_err(|e| sqlx_to_provider_error("append_with_execution", e))?;
-        self.append_history_in_tx(&mut tx, instance, execution_id, &new_events, packet_limit)
-            .await?;
-
-        tx.commit()
-            .await
-            .map_err(|e| sqlx_to_provider_error("append_with_execution", e))?;
-        Ok(())
+        self.run_tx("append_with_execution", |mut tx| {
+            let new_events = &new_events;
+            async move {
+                let packet_limit = packet_limit(&mut tx, new_events.len())
+                    .await
+                    .map_err(TxError::BeforeCommit)?;
+                self.append_history_in_tx(
+                    &mut tx,
+                    instance,
+                    execution_id,
+                    new_events,
+                    packet_limit,
+                    "append_with_execution",
+                )
+                .await?;
+                tx.commit().await.map_err(TxError::Commit)?;
+                Ok(())
+            }
+        })
+        .await
     }
 
     async fn enqueue_for_orchestrator(
@@ -1480,31 +1836,68 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
                 format!("Serialization error: {e}"),
             )
         })?;
-
-        let pool = self.acquire_pool("enqueue_for_orchestrator")?;
-        let now_ms = now_millis();
-        let visible_at = match (&item, delay) {
-            (_, Some(d)) => offset_millis(now_ms, d),
-            (WorkItem::TimerFired { fire_at_ms, .. }, None) => *fire_at_ms as i64,
-            (_, None) => now_ms,
-        };
-        let id = next_seq_id();
-
         let sql = format!(
             "INSERT INTO {} (id, instance_id, work_item, visible_at, created_at) VALUES (?, ?, ?, ?, ?)",
             self.tables.orchestrator_queue
         );
-        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(id)
-            .bind(instance)
-            .bind(raw)
-            .bind(visible_at)
-            .bind(now_ms)
-            .execute(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("enqueue_for_orchestrator", e))?;
 
-        Ok(())
+        let mut pool = self.acquire_pool("enqueue_for_orchestrator")?;
+        let mut failover_attempts = 0usize;
+        let mut conflict_attempts = 0usize;
+
+        loop {
+            let now_ms = now_millis();
+            let visible_at = match (&item, delay) {
+                (_, Some(d)) => offset_millis(now_ms, d),
+                (WorkItem::TimerFired { fire_at_ms, .. }, None) => *fire_at_ms as i64,
+                (_, None) => now_ms,
+            };
+            let id = next_seq_id();
+
+            match sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(id)
+                .bind(instance)
+                .bind(&raw)
+                .bind(visible_at)
+                .bind(now_ms)
+                .execute(&pool)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(err)
+                    if is_pre_dispatch_pool_error(&err)
+                        && failover_attempts + 1 < MAX_POOL_FAILOVER_ATTEMPTS =>
+                {
+                    if let Some(next) =
+                        self.next_failover_pool("enqueue_for_orchestrator", &pool, &err)
+                    {
+                        failover_attempts += 1;
+                        pool = next;
+                        continue;
+                    }
+                    return Err(sqlx_to_provider_error("enqueue_for_orchestrator", err));
+                }
+                Err(err)
+                    if (is_duplicate_key_error(&err) || is_tx_abort_conflict(&err))
+                        && conflict_attempts + 1 < MAX_TX_RETRIES =>
+                {
+                    conflict_attempts += 1;
+                    let backoff_ms = 2 * (conflict_attempts as u64);
+                    debug!(
+                        operation = "enqueue_for_orchestrator",
+                        attempt = conflict_attempts,
+                        backoff_ms,
+                        error = %err,
+                        "Retrying orchestrator enqueue"
+                    );
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    if let Ok(fresh) = self.pool.resolve_pool() {
+                        pool = fresh;
+                    }
+                }
+                Err(err) => return Err(sqlx_to_provider_error("enqueue_for_orchestrator", err)),
+            }
+        }
     }
 
     async fn enqueue_for_worker(&self, item: WorkItem) -> Result<(), ProviderError> {
@@ -1529,30 +1922,66 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         let raw = serde_json::to_string(&item).map_err(|e| {
             ProviderError::permanent("enqueue_for_worker", format!("Serialization error: {e}"))
         })?;
-        let pool = self.acquire_pool("enqueue_for_worker")?;
-        let now_ms = now_millis();
-        let id = next_seq_id();
-
         let sql = format!(
             "INSERT INTO {} (id, work_item, visible_at, created_at, instance_id, execution_id, activity_id, session_id, tag) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             self.tables.worker_queue
         );
-        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(id)
-            .bind(raw)
-            .bind(now_ms)
-            .bind(now_ms)
-            .bind(activity_instance)
-            .bind(activity_execution_id)
-            .bind(activity_id)
-            .bind(session_id)
-            .bind(tag)
-            .execute(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("enqueue_for_worker", e))?;
 
-        Ok(())
+        let mut pool = self.acquire_pool("enqueue_for_worker")?;
+        let mut failover_attempts = 0usize;
+        let mut conflict_attempts = 0usize;
+
+        loop {
+            let now_ms = now_millis();
+            let id = next_seq_id();
+
+            match sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(id)
+                .bind(&raw)
+                .bind(now_ms)
+                .bind(now_ms)
+                .bind(activity_instance)
+                .bind(activity_execution_id)
+                .bind(activity_id)
+                .bind(session_id)
+                .bind(tag)
+                .execute(&pool)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(err)
+                    if is_pre_dispatch_pool_error(&err)
+                        && failover_attempts + 1 < MAX_POOL_FAILOVER_ATTEMPTS =>
+                {
+                    if let Some(next) = self.next_failover_pool("enqueue_for_worker", &pool, &err) {
+                        failover_attempts += 1;
+                        pool = next;
+                        continue;
+                    }
+                    return Err(sqlx_to_provider_error("enqueue_for_worker", err));
+                }
+                Err(err)
+                    if (is_duplicate_key_error(&err) || is_tx_abort_conflict(&err))
+                        && conflict_attempts + 1 < MAX_TX_RETRIES =>
+                {
+                    conflict_attempts += 1;
+                    let backoff_ms = 2 * (conflict_attempts as u64);
+                    debug!(
+                        operation = "enqueue_for_worker",
+                        attempt = conflict_attempts,
+                        backoff_ms,
+                        error = %err,
+                        "Retrying worker enqueue"
+                    );
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    if let Ok(fresh) = self.pool.resolve_pool() {
+                        pool = fresh;
+                    }
+                }
+                Err(err) => return Err(sqlx_to_provider_error("enqueue_for_worker", err)),
+            }
+        }
     }
 
     async fn fetch_work_item(
@@ -1566,12 +1995,13 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
             return Ok(None);
         }
 
-        let pool = self.acquire_pool("fetch_work_item")?;
-        let now_ms = now_millis();
         let (tag_clause, tag_values) = Self::build_tag_clause(tag_filter);
+        if tag_clause == "1=0" {
+            return Ok(None);
+        }
         let batch_limit = self.candidate_batch_size;
 
-        let candidate_rows = if let Some(cfg) = session {
+        let candidates: Vec<(i64, Option<String>)> = if let Some(cfg) = session {
             let sql = format!(
                 "SELECT q.id, q.session_id \
                  FROM {} q \
@@ -1584,19 +2014,23 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
                  LIMIT ?",
                 self.tables.worker_queue, self.tables.sessions
             );
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-                .bind(now_ms)
-                .bind(now_ms)
-                .bind(now_ms)
-                .bind(&cfg.owner_id);
-            for tag in &tag_values {
-                query = query.bind(tag.as_str());
-            }
-            query = query.bind(batch_limit);
-            query
-                .fetch_all(&pool)
-                .await
-                .map_err(|e| sqlx_to_provider_error("fetch_work_item", e))?
+            self.run_read("fetch_work_item", |pool| {
+                let sql = sql.clone();
+                let tag_values = &tag_values;
+                async move {
+                    let now_ms = now_millis();
+                    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                        .bind(now_ms)
+                        .bind(now_ms)
+                        .bind(now_ms)
+                        .bind(&cfg.owner_id);
+                    for tag in tag_values {
+                        query = query.bind(tag.as_str());
+                    }
+                    query.bind(batch_limit).fetch_all(&pool).await
+                }
+            })
+            .await?
         } else {
             let sql = format!(
                 "SELECT q.id, q.session_id \
@@ -1609,23 +2043,24 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
                  LIMIT ?",
                 self.tables.worker_queue
             );
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-                .bind(now_ms)
-                .bind(now_ms);
-            for tag in &tag_values {
-                query = query.bind(tag.as_str());
-            }
-            query = query.bind(batch_limit);
-            query
-                .fetch_all(&pool)
-                .await
-                .map_err(|e| sqlx_to_provider_error("fetch_work_item", e))?
+            self.run_read("fetch_work_item", |pool| {
+                let sql = sql.clone();
+                let tag_values = &tag_values;
+                async move {
+                    let now_ms = now_millis();
+                    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                        .bind(now_ms)
+                        .bind(now_ms);
+                    for tag in tag_values {
+                        query = query.bind(tag.as_str());
+                    }
+                    query.bind(batch_limit).fetch_all(&pool).await
+                }
+            })
+            .await?
         };
 
-        for row in candidate_rows {
-            let error = |e| sqlx_to_provider_error("fetch_work_item", e);
-            let id: i64 = row.try_get("id").map_err(error)?;
-            let sess_id: Option<String> = row.try_get("session_id").map_err(error)?;
+        for (id, sess_id) in candidates {
             if let Some(claimed) = self
                 .try_claim_worker_candidate(id, sess_id.as_deref(), lock_timeout, session)
                 .await?
@@ -1642,107 +2077,115 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         token: &str,
         completion: Option<WorkItem>,
     ) -> Result<(), ProviderError> {
-        let pool = self.acquire_pool("ack_work_item")?;
-        let mut tx = pool
-            .begin()
-            .await
-            .map_err(|e| sqlx_to_provider_error("ack_work_item", e))?;
-
-        let find_sql = format!(
-            "SELECT id, session_id, locked_until FROM {} WHERE lock_token = ? FOR UPDATE",
-            self.tables.worker_queue
-        );
-        let row = sqlx::query(sqlx::AssertSqlSafe(find_sql.as_str()))
-            .bind(token)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("ack_work_item", e))?;
-
-        let now_ms = now_millis();
-        let Some(row) = row else {
-            let _ = tx.rollback().await;
-            return Err(ProviderError::permanent(
-                "ack_work_item",
-                "Activity was cancelled or lock expired (worker queue row not found)",
-            ));
+        let prepared_completion = match &completion {
+            Some(comp) => {
+                let instance = match comp {
+                    WorkItem::ActivityCompleted { instance, .. }
+                    | WorkItem::ActivityFailed { instance, .. } => instance.as_str(),
+                    _ => {
+                        return Err(ProviderError::permanent(
+                            "ack_work_item",
+                            "Invalid completion type for worker ack",
+                        ));
+                    }
+                };
+                let raw = serde_json::to_string(comp).map_err(|e| {
+                    ProviderError::permanent("ack_work_item", format!("Serialization error: {e}"))
+                })?;
+                Some((instance, raw))
+            }
+            None => None,
         };
 
-        let id: i64 = row
-            .try_get("id")
-            .map_err(|e| sqlx_to_provider_error("ack_work_item", e))?;
-        let session_id: Option<String> = row
-            .try_get("session_id")
-            .map_err(|e| sqlx_to_provider_error("ack_work_item", e))?;
-        let locked_until: Option<i64> = row
-            .try_get("locked_until")
-            .map_err(|e| sqlx_to_provider_error("ack_work_item", e))?;
+        let session_id = self
+            .run_tx("ack_work_item", |mut tx| {
+                let prepared_completion = prepared_completion.as_ref();
+                async move {
+                    let find_sql = format!(
+                        "SELECT id, session_id, locked_until FROM {} WHERE lock_token = ? FOR UPDATE",
+                        self.tables.worker_queue
+                    );
+                    let row = sqlx::query(sqlx::AssertSqlSafe(find_sql))
+                        .bind(token)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(TxError::BeforeCommit)?;
 
-        if locked_until.unwrap_or(0) <= now_ms {
-            let _ = tx.rollback().await;
-            return Err(ProviderError::permanent(
-                "ack_work_item",
-                "Activity lock expired before acknowledgement",
-            ));
-        }
+                    let now_ms = now_millis();
+                    let Some(row) = row else {
+                        let _ = tx.rollback().await;
+                        return Err(TxError::Provider(ProviderError::permanent(
+                            "ack_work_item",
+                            "Activity was cancelled or lock expired (worker queue row not found)",
+                        )));
+                    };
 
-        let del_sql = format!(
-            "DELETE FROM {} WHERE id = ? AND lock_token = ?",
-            self.tables.worker_queue
-        );
-        let del_res = sqlx::query(sqlx::AssertSqlSafe(del_sql.as_str()))
-            .bind(id)
-            .bind(token)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| sqlx_to_provider_error("ack_work_item", e))?;
+                    let id: i64 = row.try_get("id").map_err(TxError::BeforeCommit)?;
+                    let session_id: Option<String> =
+                        row.try_get("session_id").map_err(TxError::BeforeCommit)?;
+                    let locked_until: Option<i64> =
+                        row.try_get("locked_until").map_err(TxError::BeforeCommit)?;
 
-        if del_res.rows_affected() == 0 {
-            let _ = tx.rollback().await;
-            return Err(ProviderError::permanent(
-                "ack_work_item",
-                "Activity was cancelled or lock expired",
-            ));
-        }
+                    if locked_until.unwrap_or(0) <= now_ms {
+                        let _ = tx.rollback().await;
+                        return Err(TxError::Provider(ProviderError::permanent(
+                            "ack_work_item",
+                            "Activity lock expired before acknowledgement",
+                        )));
+                    }
 
-        if let Some(comp) = completion {
-            let instance = match &comp {
-                WorkItem::ActivityCompleted { instance, .. }
-                | WorkItem::ActivityFailed { instance, .. } => instance.as_str(),
-                _ => {
-                    let _ = tx.rollback().await;
-                    return Err(ProviderError::permanent(
-                        "ack_work_item",
-                        "Invalid completion type for worker ack",
-                    ));
+                    let del_sql = format!(
+                        "DELETE FROM {} WHERE id = ? AND lock_token = ?",
+                        self.tables.worker_queue
+                    );
+                    let del_res = sqlx::query(sqlx::AssertSqlSafe(del_sql))
+                        .bind(id)
+                        .bind(token)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(TxError::BeforeCommit)?;
+
+                    if del_res.rows_affected() == 0 {
+                        let _ = tx.rollback().await;
+                        return Err(TxError::Provider(ProviderError::permanent(
+                            "ack_work_item",
+                            "Activity was cancelled or lock expired",
+                        )));
+                    }
+
+                    if let Some((instance, raw)) = prepared_completion {
+                        let qid = next_seq_id();
+                        let ins_sql = format!(
+                            "INSERT INTO {} (id, instance_id, work_item, visible_at, created_at) VALUES (?, ?, ?, ?, ?)",
+                            self.tables.orchestrator_queue
+                        );
+                        sqlx::query(sqlx::AssertSqlSafe(ins_sql))
+                            .bind(qid)
+                            .bind(*instance)
+                            .bind(raw.as_str())
+                            .bind(now_ms)
+                            .bind(now_ms)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|e| {
+                                if is_duplicate_key_error(&e) {
+                                    TxError::QueueIdCollision(e)
+                                } else {
+                                    TxError::BeforeCommit(e)
+                                }
+                            })?;
+                    }
+
+                    tx.commit().await.map_err(TxError::Commit)?;
+                    Ok(session_id)
                 }
-            };
-            let raw = serde_json::to_string(&comp).map_err(|e| {
-                ProviderError::permanent("ack_work_item", format!("Serialization error: {e}"))
-            })?;
-            let qid = next_seq_id();
-            let ins_sql = format!(
-                "INSERT INTO {} (id, instance_id, work_item, visible_at, created_at) VALUES (?, ?, ?, ?, ?)",
-                self.tables.orchestrator_queue
-            );
-            sqlx::query(sqlx::AssertSqlSafe(ins_sql.as_str()))
-                .bind(qid)
-                .bind(instance)
-                .bind(raw)
-                .bind(now_ms)
-                .bind(now_ms)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| sqlx_to_provider_error("ack_work_item", e))?;
-        }
-
-        tx.commit()
-            .await
-            .map_err(|e| sqlx_to_provider_error("ack_work_item", e))?;
+            })
+            .await?;
 
         // Best-effort session activity timestamp update AFTER commit so we never invert
         // the `sessions -> worker_queue` transaction lock order.
         if let Some(sid) = session_id {
-            self.touch_session_activity(&pool, &sid).await;
+            self.touch_session_activity(&sid).await;
         }
 
         Ok(())
@@ -1753,35 +2196,30 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         token: &str,
         extend_for: Duration,
     ) -> Result<(), ProviderError> {
-        let pool = self.acquire_pool("renew_work_item_lock")?;
         let find_sql = format!(
             "SELECT id, session_id, locked_until FROM {} WHERE lock_token = ? LIMIT 1",
             self.tables.worker_queue
         );
-        let row = sqlx::query(sqlx::AssertSqlSafe(find_sql.as_str()))
-            .bind(token)
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("renew_work_item_lock", e))?;
+        let row: Option<(i64, Option<String>, Option<i64>)> = self
+            .run_read("renew_work_item_lock", |pool| {
+                let find_sql = find_sql.clone();
+                async move {
+                    sqlx::query_as(sqlx::AssertSqlSafe(find_sql))
+                        .bind(token)
+                        .fetch_optional(&pool)
+                        .await
+                }
+            })
+            .await?;
 
-        let Some(row) = row else {
+        let Some((id, session_id, locked_until)) = row else {
             return Err(ProviderError::permanent(
                 "renew_work_item_lock",
                 "Lock renewal failed - activity was cancelled or lock expired",
             ));
         };
 
-        let id: i64 = row
-            .try_get("id")
-            .map_err(|e| sqlx_to_provider_error("renew_work_item_lock", e))?;
-        let session_id: Option<String> = row
-            .try_get("session_id")
-            .map_err(|e| sqlx_to_provider_error("renew_work_item_lock", e))?;
-        let current_until: i64 = row
-            .try_get::<Option<i64>, _>("locked_until")
-            .map_err(|e| sqlx_to_provider_error("renew_work_item_lock", e))?
-            .unwrap_or(0);
-
+        let current_until = locked_until.unwrap_or(0);
         let now_ms = now_millis();
         if current_until <= now_ms {
             return Err(ProviderError::permanent(
@@ -1796,16 +2234,25 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
              WHERE id = ? AND lock_token = ? AND locked_until > ?",
             self.tables.worker_queue
         );
-        let res = sqlx::query(sqlx::AssertSqlSafe(upd_sql.as_str()))
-            .bind(new_until)
-            .bind(id)
-            .bind(token)
-            .bind(now_ms)
-            .execute(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("renew_work_item_lock", e))?;
+        let rows_affected = self
+            .run_read("renew_work_item_lock", |pool| {
+                let upd_sql = upd_sql.clone();
+                async move {
+                    let check_now = now_millis();
+                    let target_until = new_until.max(offset_millis(check_now, extend_for));
+                    sqlx::query(sqlx::AssertSqlSafe(upd_sql))
+                        .bind(target_until)
+                        .bind(id)
+                        .bind(token)
+                        .bind(check_now)
+                        .execute(&pool)
+                        .await
+                        .map(|r| r.rows_affected())
+                }
+            })
+            .await?;
 
-        if res.rows_affected() == 0 {
+        if rows_affected == 0 {
             return Err(ProviderError::permanent(
                 "renew_work_item_lock",
                 "Lock renewal failed - activity was cancelled or lock expired",
@@ -1813,7 +2260,7 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         }
 
         if let Some(sid) = session_id {
-            self.touch_session_activity(&pool, &sid).await;
+            self.touch_session_activity(&sid).await;
         }
 
         Ok(())
@@ -1825,12 +2272,6 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         delay: Option<Duration>,
         ignore_attempt: bool,
     ) -> Result<(), ProviderError> {
-        let now_ms = now_millis();
-        let visible_at = match delay {
-            Some(d) => offset_millis(now_ms, d),
-            None => now_ms,
-        };
-
         let sql = if ignore_attempt {
             format!(
                 "UPDATE {} SET lock_token = NULL, locked_until = NULL, visible_at = ?, \
@@ -1846,15 +2287,56 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
             )
         };
 
-        let pool = self.acquire_pool("abandon_work_item")?;
-        let res = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(visible_at)
-            .bind(token)
-            .execute(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("abandon_work_item", e))?;
+        let mut pool = self.acquire_pool("abandon_work_item")?;
+        let mut failover_attempts = 0usize;
+        let mut conflict_attempts = 0usize;
 
-        if res.rows_affected() == 0 {
+        let rows_affected = loop {
+            let now_ms = now_millis();
+            let visible_at = match delay {
+                Some(d) => offset_millis(now_ms, d),
+                None => now_ms,
+            };
+            match sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(visible_at)
+                .bind(token)
+                .execute(&pool)
+                .await
+            {
+                Ok(res) => break res.rows_affected(),
+                Err(err)
+                    if is_pre_dispatch_pool_error(&err)
+                        && failover_attempts + 1 < MAX_POOL_FAILOVER_ATTEMPTS =>
+                {
+                    if let Some(next) = self.next_failover_pool("abandon_work_item", &pool, &err) {
+                        failover_attempts += 1;
+                        pool = next;
+                        continue;
+                    }
+                    return Err(sqlx_to_provider_error("abandon_work_item", err));
+                }
+                Err(err)
+                    if is_tx_abort_conflict(&err) && conflict_attempts + 1 < MAX_TX_RETRIES =>
+                {
+                    conflict_attempts += 1;
+                    let backoff_ms = 2 * (conflict_attempts as u64);
+                    debug!(
+                        operation = "abandon_work_item",
+                        attempt = conflict_attempts,
+                        backoff_ms,
+                        error = %err,
+                        "Retrying worker abandon after transient conflict"
+                    );
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    if let Ok(fresh) = self.pool.resolve_pool() {
+                        pool = fresh;
+                    }
+                }
+                Err(err) => return Err(sqlx_to_provider_error("abandon_work_item", err)),
+            }
+        };
+
+        if rows_affected == 0 {
             return Err(ProviderError::permanent(
                 "abandon_work_item",
                 "Invalid lock token or already acked",
@@ -1874,41 +2356,48 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
             return Ok(0);
         }
 
-        let pool = self.acquire_pool("renew_session_lock")?;
-        let now_ms = now_millis();
-        let locked_until = offset_millis(now_ms, extend_for);
         let idle_ms = idle_timeout.as_millis().min(i64::MAX as u128) as i64;
-        let idle_cutoff = now_ms.saturating_sub(idle_ms);
+        let mut total_renewed = 0usize;
 
-        let placeholders = vec!["?"; owner_ids.len()].join(", ");
-        let sql = format!(
-            "UPDATE {} SET locked_until = GREATEST(locked_until, ?) \
-             WHERE worker_id IN ({placeholders}) \
-               AND locked_until > ? \
-               AND last_activity_at > ?",
-            self.tables.sessions
-        );
-
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(locked_until);
-        for owner in owner_ids {
-            query = query.bind(*owner);
+        for chunk in owner_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "UPDATE {} SET locked_until = GREATEST(locked_until, ?) \
+                 WHERE worker_id IN ({placeholders}) \
+                   AND locked_until > ? \
+                   AND last_activity_at > ?",
+                self.tables.sessions
+            );
+            let renewed = self
+                .run_read("renew_session_lock", |pool| {
+                    let sql = sql.clone();
+                    async move {
+                        let now_ms = now_millis();
+                        let locked_until = offset_millis(now_ms, extend_for);
+                        let idle_cutoff = now_ms.saturating_sub(idle_ms);
+                        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(locked_until);
+                        for owner in chunk {
+                            query = query.bind(*owner);
+                        }
+                        query
+                            .bind(now_ms)
+                            .bind(idle_cutoff)
+                            .execute(&pool)
+                            .await
+                            .map(|r| r.rows_affected() as usize)
+                    }
+                })
+                .await?;
+            total_renewed += renewed;
         }
-        query = query.bind(now_ms).bind(idle_cutoff);
 
-        let res = query
-            .execute(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("renew_session_lock", e))?;
-
-        Ok(res.rows_affected() as usize)
+        Ok(total_renewed)
     }
 
     async fn cleanup_orphaned_sessions(
         &self,
         _idle_timeout: Duration,
     ) -> Result<usize, ProviderError> {
-        let pool = self.acquire_pool("cleanup_orphaned_sessions")?;
-        let now_ms = now_millis();
         let sql = format!(
             "DELETE s FROM {} s \
              LEFT JOIN {} wq ON wq.session_id = s.session_id \
@@ -1916,13 +2405,18 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
             self.tables.sessions, self.tables.worker_queue
         );
 
-        let res = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(now_ms)
-            .execute(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("cleanup_orphaned_sessions", e))?;
-
-        Ok(res.rows_affected() as usize)
+        self.run_read("cleanup_orphaned_sessions", |pool| {
+            let sql = sql.clone();
+            async move {
+                let now_ms = now_millis();
+                sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .bind(now_ms)
+                    .execute(&pool)
+                    .await
+                    .map(|r| r.rows_affected() as usize)
+            }
+        })
+        .await
     }
 
     fn as_management_capability(&self) -> Option<&dyn ProviderAdmin> {
@@ -1934,31 +2428,25 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         instance: &str,
         last_seen_version: u64,
     ) -> Result<Option<(Option<String>, u64)>, ProviderError> {
-        let pool = self.acquire_pool("get_custom_status")?;
         let sql = format!(
             "SELECT custom_status, custom_status_version FROM {} \
              WHERE instance_id = ? AND custom_status_version > ?",
             self.tables.instances
         );
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-            .bind(instance)
-            .bind(last_seen_version as i64)
-            .fetch_optional(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("get_custom_status", e))?;
+        let row: Option<(Option<String>, i64)> = self
+            .run_read("get_custom_status", |pool| {
+                let sql = sql.clone();
+                async move {
+                    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                        .bind(instance)
+                        .bind(last_seen_version as i64)
+                        .fetch_optional(&pool)
+                        .await
+                }
+            })
+            .await?;
 
-        match row {
-            Some(r) => {
-                let status: Option<String> = r
-                    .try_get("custom_status")
-                    .map_err(|e| sqlx_to_provider_error("get_custom_status", e))?;
-                let ver: i64 = r
-                    .try_get("custom_status_version")
-                    .map_err(|e| sqlx_to_provider_error("get_custom_status", e))?;
-                Ok(Some((status, ver.max(0) as u64)))
-            }
-            None => Ok(None),
-        }
+        Ok(row.map(|(status, ver)| (status, ver.max(0) as u64)))
     }
 
     async fn get_kv_value(
@@ -1966,7 +2454,6 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         instance: &str,
         key: &str,
     ) -> Result<Option<String>, ProviderError> {
-        let pool = self.acquire_pool("get_kv_value")?;
         let sql = format!(
             "SELECT value FROM (\
                  SELECT value, 0 AS priority FROM {} WHERE instance_id = ? AND kv_key = ? \
@@ -1975,29 +2462,40 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
              ) candidates ORDER BY priority LIMIT 1",
             self.tables.kv_delta, self.tables.kv_store
         );
-        sqlx::query_scalar::<_, Option<String>>(sqlx::AssertSqlSafe(sql))
-            .bind(instance)
-            .bind(key)
-            .bind(instance)
-            .bind(key)
-            .fetch_optional(&pool)
-            .await
-            .map(Option::flatten)
-            .map_err(|e| sqlx_to_provider_error("get_kv_value", e))
+        let value: Option<Option<String>> = self
+            .run_read("get_kv_value", |pool| {
+                let sql = sql.clone();
+                async move {
+                    sqlx::query_scalar::<_, Option<String>>(sqlx::AssertSqlSafe(sql))
+                        .bind(instance)
+                        .bind(key)
+                        .bind(instance)
+                        .bind(key)
+                        .fetch_optional(&pool)
+                        .await
+                }
+            })
+            .await?;
+        Ok(value.flatten())
     }
 
     async fn get_kv_all_values(
         &self,
         instance: &str,
     ) -> Result<HashMap<String, String>, ProviderError> {
-        let pool = self.acquire_pool("get_kv_all_values")?;
         let sql = self.effective_kv_sql("v.kv_key, v.value");
-        let rows: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(instance)
-            .bind(instance)
-            .fetch_all(&pool)
-            .await
-            .map_err(|e| sqlx_to_provider_error("get_kv_all_values", e))?;
+        let rows: Vec<(String, String)> = self
+            .run_read("get_kv_all_values", |pool| {
+                let sql = sql.clone();
+                async move {
+                    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                        .bind(instance)
+                        .bind(instance)
+                        .fetch_all(&pool)
+                        .await
+                }
+            })
+            .await?;
         Ok(rows.into_iter().collect())
     }
 
@@ -2005,7 +2503,6 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
         &self,
         instance: &str,
     ) -> Result<Option<SystemStats>, ProviderError> {
-        let pool = self.acquire_pool("get_instance_stats")?;
         let kv_bytes = self.effective_kv_sql("OCTET_LENGTH(v.value) AS bytes");
         let sql = format!(
             "SELECT hist.event_count, hist.history_bytes, hist.first_event, kv.key_count, kv.value_bytes \
@@ -2021,18 +2518,24 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
              ) kv",
             self.tables.instances, self.tables.history
         );
-        let error = |e| sqlx_to_provider_error("get_instance_stats", e);
-        let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(instance)
-            .bind(instance)
-            .bind(instance)
-            .fetch_optional(&pool)
-            .await
-            .map_err(error)?
+        let Some(row) = self
+            .run_read("get_instance_stats", |pool| {
+                let sql = sql.clone();
+                async move {
+                    sqlx::query(sqlx::AssertSqlSafe(sql))
+                        .bind(instance)
+                        .bind(instance)
+                        .bind(instance)
+                        .fetch_optional(&pool)
+                        .await
+                }
+            })
+            .await?
         else {
             return Ok(None);
         };
 
+        let error = |e| sqlx_to_provider_error("get_instance_stats", e);
         let history_event_count: i64 = row.try_get("event_count").map_err(error)?;
         let history_size_bytes: i64 = row.try_get("history_bytes").map_err(error)?;
         let kv_user_key_count: i64 = row.try_get("key_count").map_err(error)?;
@@ -2071,6 +2574,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
     #[allow(clippy::too_many_arguments)]
     async fn ack_orchestration_item_once(
         &self,
+        mut tx: Transaction<'static, MySql>,
         lock_token: &str,
         execution_id: u64,
         history_delta: &[Event],
@@ -2078,30 +2582,26 @@ impl<P: PoolResolver> MysqlProvider<P> {
         orchestrator_items: &[WorkItem],
         metadata: &ExecutionMetadata,
         cancelled_activities: &[ScheduledActivityIdentifier],
-    ) -> Result<(), ProviderError> {
-        let pool = self.acquire_pool("ack_orchestration_item")?;
-        let mut tx = pool
-            .begin()
-            .await
-            .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
-
+    ) -> Result<(), TxError> {
         let Some((instance_id, locked_until)) = self
-            .lock_orchestration_lease(&mut tx, "ack_orchestration_item", lock_token)
-            .await?
+            .lock_orchestration_lease(&mut tx, lock_token)
+            .await
+            .map_err(TxError::BeforeCommit)?
         else {
-            return Err(ProviderError::permanent(
+            let _ = tx.rollback().await;
+            return Err(TxError::Provider(ProviderError::permanent(
                 "ack_orchestration_item",
                 "Invalid lock token",
-            ));
+            )));
         };
         let instance_id = instance_id.as_str();
         let now_ms = now_millis();
         if locked_until <= now_ms {
             let _ = tx.rollback().await;
-            return Err(ProviderError::permanent(
+            return Err(TxError::Provider(ProviderError::permanent(
                 "ack_orchestration_item",
                 "Instance lock expired",
-            ));
+            )));
         }
 
         // Step 2: Delete consumed orchestrator_queue messages tagged with our lock_token.
@@ -2114,7 +2614,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
             .bind(lock_token)
             .execute(&mut *tx)
             .await
-            .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
+            .map_err(TxError::BeforeCommit)?;
 
         // Step 3: Create or update instance metadata when provided by runtime.
         if let Some(name) = &metadata.orchestration_name {
@@ -2145,7 +2645,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
                 .bind(now_ms)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
+                .map_err(TxError::BeforeCommit)?;
         } else {
             let bump_inst_sql = format!(
                 "UPDATE {} SET current_execution_id = GREATEST(current_execution_id, ?), updated_at = ? WHERE instance_id = ?",
@@ -2157,7 +2657,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
                 .bind(instance_id)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
+                .map_err(TxError::BeforeCommit)?;
         }
 
         // Step 4: Idempotently ensure execution row exists without overwriting existing status.
@@ -2173,7 +2673,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
             .bind(now_ms)
             .execute(&mut *tx)
             .await
-            .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
+            .map_err(TxError::BeforeCommit)?;
 
         if let Some(pinned) = &metadata.pinned_duroxide_version {
             let pin_sql = format!(
@@ -2189,11 +2689,10 @@ impl<P: PoolResolver> MysqlProvider<P> {
                 .bind(execution_id as i64)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
+                .map_err(TxError::BeforeCommit)?;
         }
 
         // Step 5: Append history_delta events (duplicate event_id fails & rolls back entire turn).
-        let write_error = |e| sqlx_to_provider_error("ack_orchestration_item", e);
         let packet_limit = packet_limit(
             &mut tx,
             history_delta
@@ -2202,13 +2701,14 @@ impl<P: PoolResolver> MysqlProvider<P> {
                 .max(orchestrator_items.len()),
         )
         .await
-        .map_err(write_error)?;
+        .map_err(TxError::BeforeCommit)?;
         self.append_history_in_tx(
             &mut tx,
             instance_id,
             execution_id,
             history_delta,
             packet_limit,
+            "ack_orchestration_item",
         )
         .await?;
 
@@ -2230,7 +2730,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
                     .bind(execution_id as i64)
                     .execute(&mut *tx)
                     .await
-                    .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
+                    .map_err(TxError::BeforeCommit)?;
             } else {
                 let status_sql = format!(
                     "UPDATE {} SET status = ?, output = ? \
@@ -2244,7 +2744,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
                     .bind(execution_id as i64)
                     .execute(&mut *tx)
                     .await
-                    .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
+                    .map_err(TxError::BeforeCommit)?;
             }
         }
 
@@ -2266,7 +2766,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
                     .bind(instance_id)
                     .execute(&mut *tx)
                     .await
-                    .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
+                    .map_err(TxError::BeforeCommit)?;
             }
             Some(None) => {
                 let cs_sql = format!(
@@ -2279,7 +2779,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
                     .bind(instance_id)
                     .execute(&mut *tx)
                     .await
-                    .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
+                    .map_err(TxError::BeforeCommit)?;
             }
             None => {}
         }
@@ -2308,7 +2808,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
                         .bind(ts)
                         .execute(&mut *tx)
                         .await
-                        .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
+                        .map_err(TxError::BeforeCommit)?;
                 }
                 EventKind::KeyValueCleared { key } => {
                     let kv_sql = format!(
@@ -2324,7 +2824,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
                         .bind(now_ms)
                         .execute(&mut *tx)
                         .await
-                        .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
+                        .map_err(TxError::BeforeCommit)?;
                 }
                 EventKind::KeyValuesCleared => {
                     let upd_delta_sql = format!(
@@ -2336,7 +2836,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
                         .bind(instance_id)
                         .execute(&mut *tx)
                         .await
-                        .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
+                        .map_err(TxError::BeforeCommit)?;
 
                     let tombstones = format!(
                         "INSERT INTO {} (instance_id, kv_key, value, last_updated_at_ms) \
@@ -2350,7 +2850,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
                         .bind(now_ms)
                         .execute(&mut *tx)
                         .await
-                        .map_err(write_error)?;
+                        .map_err(TxError::BeforeCommit)?;
                 }
                 _ => {}
             }
@@ -2372,7 +2872,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
                 .bind(instance_id)
                 .execute(&mut *tx)
                 .await
-                .map_err(write_error)?;
+                .map_err(TxError::BeforeCommit)?;
 
             let delete = format!(
                 "DELETE s FROM {} s JOIN {} d \
@@ -2384,7 +2884,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
                 .bind(instance_id)
                 .execute(&mut *tx)
                 .await
-                .map_err(write_error)?;
+                .map_err(TxError::BeforeCommit)?;
 
             let clear_delta_sql =
                 format!("DELETE FROM {} WHERE instance_id = ?", self.tables.kv_delta);
@@ -2392,8 +2892,16 @@ impl<P: PoolResolver> MysqlProvider<P> {
                 .bind(instance_id)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
+                .map_err(TxError::BeforeCommit)?;
         }
+
+        let queue_write_error = |err| {
+            if is_duplicate_key_error(&err) {
+                TxError::QueueIdCollision(err)
+            } else {
+                TxError::BeforeCommit(err)
+            }
+        };
 
         // Step 9: Enqueue worker_items BEFORE deleting cancelled_activities (critical ordering).
         if !worker_items.is_empty() {
@@ -2423,10 +2931,10 @@ impl<P: PoolResolver> MysqlProvider<P> {
                     _ => (None, None, None, None, None),
                 };
                 let raw = serde_json::to_string(item).map_err(|e| {
-                    ProviderError::permanent(
+                    TxError::Provider(ProviderError::permanent(
                         "ack_orchestration_item",
                         format!("Serialization error: {e}"),
-                    )
+                    ))
                 })?;
                 let bytes = raw.len()
                     + act_inst.map_or(0, str::len)
@@ -2445,9 +2953,9 @@ impl<P: PoolResolver> MysqlProvider<P> {
                             .push_bind(tag);
                     })
                     .await
-                    .map_err(write_error)?;
+                    .map_err(queue_write_error)?;
             }
-            batch.flush(&mut tx).await.map_err(write_error)?;
+            batch.flush(&mut tx).await.map_err(queue_write_error)?;
         }
 
         // Step 10: Delete cancelled_activities via multi-column tuple IN clause.
@@ -2467,7 +2975,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
             query
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
+                .map_err(TxError::BeforeCommit)?;
         }
 
         // Step 11: Enqueue follow-up orchestrator_items.
@@ -2485,10 +2993,10 @@ impl<P: PoolResolver> MysqlProvider<P> {
                     continue;
                 };
                 let raw = serde_json::to_string(item).map_err(|e| {
-                    ProviderError::permanent(
+                    TxError::Provider(ProviderError::permanent(
                         "ack_orchestration_item",
                         format!("Serialization error: {e}"),
-                    )
+                    ))
                 })?;
                 let visible_at = match item {
                     WorkItem::TimerFired { fire_at_ms, .. } => *fire_at_ms as i64,
@@ -2503,9 +3011,9 @@ impl<P: PoolResolver> MysqlProvider<P> {
                             .push_bind(now_ms);
                     })
                     .await
-                    .map_err(write_error)?;
+                    .map_err(queue_write_error)?;
             }
-            batch.flush(&mut tx).await.map_err(write_error)?;
+            batch.flush(&mut tx).await.map_err(queue_write_error)?;
         }
 
         // Step 12: Re-verify lease did not expire during turn commit and delete lock row.
@@ -2520,20 +3028,17 @@ impl<P: PoolResolver> MysqlProvider<P> {
             .bind(final_now)
             .execute(&mut *tx)
             .await
-            .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
+            .map_err(TxError::BeforeCommit)?;
 
         if del_lock.rows_affected() == 0 {
             let _ = tx.rollback().await;
-            return Err(ProviderError::permanent(
+            return Err(TxError::Provider(ProviderError::permanent(
                 "ack_orchestration_item",
                 "Instance lock expired",
-            ));
+            )));
         }
 
-        tx.commit()
-            .await
-            .map_err(|e| sqlx_to_provider_error("ack_orchestration_item", e))?;
-
+        tx.commit().await.map_err(TxError::Commit)?;
         Ok(())
     }
 }
@@ -2624,10 +3129,12 @@ mod tests {
         assert_eq!(admin_err.operation, "get_queue_depths");
         assert_eq!(calls.load(Ordering::SeqCst), 3);
 
-        // Swap in a closed pool: both Provider and ProviderAdmin must now hit the new pool.
+        // Swap in a closed pool: both Provider and ProviderAdmin must now hit the new pool,
+        // probe once for failover, recognize the same pool was returned, and fail fast.
         if let Ok(mut guard) = current.lock() {
-            *guard = Some(closed_pool);
+            *guard = Some(closed_pool.clone());
         }
+        assert!(!closed_pool.supports_failover());
         assert!(provider.resolve_pool().is_ok());
 
         let Err(read_err) = provider.read("inst-1").await else {
@@ -2657,9 +3164,24 @@ mod tests {
             removed_err.message.contains("no live pool"),
             "{removed_err}"
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 7);
+        // 3 initial None calls + 1 resolve_pool + 2 (acquire + 1 failover probe) on read
+        // + 2 (acquire + 1 failover probe) on get_queue_depths + 1 final None call = 9.
+        assert_eq!(calls.load(Ordering::SeqCst), 9);
 
         Ok(())
+    }
+
+    #[test]
+    fn empty_tag_filters_render_valid_sql() {
+        let empty = std::collections::HashSet::new();
+        assert_eq!(
+            MysqlProvider::<MySqlPool>::build_tag_clause(&TagFilter::Tags(empty.clone())),
+            ("1=0".to_string(), Vec::new())
+        );
+        assert_eq!(
+            MysqlProvider::<MySqlPool>::build_tag_clause(&TagFilter::DefaultAnd(empty)),
+            ("q.tag IS NULL".to_string(), Vec::new())
+        );
     }
 
     #[tokio::test]

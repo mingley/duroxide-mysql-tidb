@@ -7,13 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `MysqlProvider::ping` for health checks (using `PoolResolver` failover when configured), `PoolResolver::supports_failover` (default `true`, `false` for static `MySqlPool`), and `MysqlProviderConfig::test_before_acquire`.
+
 ### Changed
+- Transparently fail over across distinct pools from `PoolResolver` on pool/connection errors (`PoolTimedOut`, `PoolClosed`, `Io`, server shutdown/failover codes) across reads, queue polls, lease renewals, transactions, and management operations, without adding latency to static single-pool configurations.
+- Retry server-aborted concurrency conflicts and queue-ID collisions across transactional and idempotent operations, while never replaying ambiguous post-commit transport errors on non-idempotent writes.
+- Embed a 13-bit per-process random node ID in monotonic 64-bit `next_seq_id()` values (`[41-bit ms][9-bit seq][13-bit node_id]`) and retry queue primary-key collisions so multi-pod deployments cannot hit permanent `ER_DUP_ENTRY` failures on `orchestrator_queue` or `worker_queue`.
+- Expand MySQL 8.0+ and TiDB error classification (`1053`, `1077`, `1203`, `1226`, `1290` read-only, `1317`, `1836`, `1927`, `3024`, `4031`, TiDB `9008`/`9010`/`9011`/`9015`, transient `Protocol` EOFs), and classify TiDB `8003`/`8004` (`ErrTxnTooLarge`) as permanent.
+- Chunk `IN (...)` clauses to 500 items in `delete_instances_atomic`, `delete_instance_bulk`, `prune_executions_bulk`, and `renew_session_lock`, and skip concurrently deleted instances during `prune_executions_bulk`.
 - Batch history, worker and orchestration inserts within the acknowledgement transaction. Batches respect a row cap and the session packet limit. Cancelled activity IDs and execution-prune deletes use bounded parameter lists.
 - Apply KV clears and terminal merges in SQL. KV lookups, instance statistics, queue depths and system metrics each use one statement. Instance statistics return counts and byte totals without transferring KV values.
 - Resolve and lock orchestration leases in one query for acknowledgement, abandonment and renewal. Acknowledgement retries emit a debug event with the attempt and backoff.
 - Add `MysqlProvider::with_candidate_batch_size` for external pools and resolvers, `MysqlProvider::table_prefix`, and a runnable database-backed greeting example.
 
 ### Fixed
+- Handle empty `TagFilter::Tags` and `TagFilter::DefaultAnd` sets without generating invalid `IN ()` SQL.
+- Skip contended queue candidates on `FOR UPDATE` / lock-update conflicts during `fetch_orchestration_item` and `fetch_work_item`, warn when skipping malformed orchestrator queue entries, and explicitly roll back the transaction before returning corrupt-history errors.
 - Compare pinned version components lexicographically so large minor or patch numbers do not collide. Preserve Duroxide 0.2.1's first-range rule.
 - Roll back orchestration claims when the history query fails. Malformed stored events retain their separate corruption handling.
 - Propagate SQL row decoding errors from management and queue operations. Use the driver's vendor error numbers and unique-violation classification.

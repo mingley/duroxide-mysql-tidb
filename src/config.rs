@@ -28,6 +28,7 @@ pub struct MysqlProviderConfig {
     pub(crate) acquire_timeout: Duration,
     pub(crate) idle_timeout: Option<Duration>,
     pub(crate) max_lifetime: Option<Duration>,
+    pub(crate) test_before_acquire: bool,
     pub(crate) table_prefix: String,
     pub(crate) auto_migrate: bool,
     pub(crate) set_read_committed: bool,
@@ -63,6 +64,7 @@ impl MysqlProviderConfig {
             acquire_timeout: Duration::from_secs(15),
             idle_timeout: Some(Duration::from_secs(300)),
             max_lifetime: Some(Duration::from_secs(1800)),
+            test_before_acquire: true,
             table_prefix: String::new(),
             auto_migrate: true,
             set_read_committed: true,
@@ -102,6 +104,13 @@ impl MysqlProviderConfig {
     #[must_use]
     pub fn max_lifetime(mut self, lifetime: Option<Duration>) -> Self {
         self.max_lifetime = lifetime;
+        self
+    }
+
+    /// Controls whether pooled connections are pinged before checkout (defaults to `true`).
+    #[must_use]
+    pub fn test_before_acquire(mut self, enabled: bool) -> Self {
+        self.test_before_acquire = enabled;
         self
     }
 
