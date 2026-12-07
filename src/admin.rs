@@ -14,6 +14,57 @@ use crate::provider::{MAX_IN_CLAUSE_ITEMS, MysqlProvider, PoolResolver, TxError}
 
 const DEFAULT_BULK_LIMIT: u32 = 1_000;
 
+#[derive(Clone, Copy)]
+pub(crate) enum DeleteMode<'a> {
+    Force,
+    RequireTerminal,
+    Bulk {
+        root: &'a str,
+        completed_before: Option<u64>,
+    },
+}
+
+impl DeleteMode<'_> {
+    pub(crate) fn from_force(force: bool) -> Self {
+        if force {
+            Self::Force
+        } else {
+            Self::RequireTerminal
+        }
+    }
+
+    pub(crate) fn allows(
+        self,
+        id: &str,
+        status: Option<&str>,
+        parent: Option<&str>,
+        completed_at: Option<i64>,
+        tree: &HashSet<&str>,
+    ) -> Result<bool, ProviderError> {
+        // ContinueAsNew ends an execution, but the instance still has a successor to run.
+        let terminal = matches!(status, Some("Completed" | "Failed"));
+        match self {
+            Self::Force => Ok(true),
+            Self::RequireTerminal if terminal => Ok(true),
+            Self::RequireTerminal => Err(ProviderError::permanent(
+                "delete_instances_atomic",
+                format!(
+                    "Instance {id} is still running. Use force=true to delete anyway, or cancel first."
+                ),
+            )),
+            Self::Bulk {
+                root,
+                completed_before,
+            } if id == root => Ok(terminal
+                && parent.is_none()
+                && completed_before.is_none_or(|cutoff| {
+                    completed_at.is_some_and(|at| i128::from(at) < i128::from(cutoff))
+                })),
+            Self::Bulk { .. } => Ok(terminal && parent.is_some_and(|p| tree.contains(p))),
+        }
+    }
+}
+
 impl<P: PoolResolver> MysqlProvider<P> {
     async fn select_bulk_instance_ids(
         &self,
@@ -28,7 +79,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
 
         let base_where = if only_terminal_roots {
             "WHERE i.parent_instance_id IS NULL \
-               AND e.status IN ('Completed', 'Failed', 'ContinuedAsNew')"
+               AND e.status IN ('Completed', 'Failed')"
         } else {
             "WHERE 1=1"
         };
@@ -582,6 +633,71 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
         ids: &[String],
         force: bool,
     ) -> Result<DeleteInstanceResult, ProviderError> {
+        self.delete_instances(ids, DeleteMode::from_force(force))
+            .await
+    }
+
+    async fn delete_instance_bulk(
+        &self,
+        filter: InstanceFilter,
+    ) -> Result<DeleteInstanceResult, ProviderError> {
+        let roots = self
+            .select_bulk_instance_ids("delete_instance_bulk", true, &filter)
+            .await?;
+
+        let mut total = DeleteInstanceResult::default();
+        for root_id in &roots {
+            let tree = self.get_instance_tree(root_id).await?;
+            let mode = DeleteMode::Bulk {
+                root: root_id,
+                completed_before: filter.completed_before,
+            };
+            let sub = self.delete_instances(&tree.all_ids, mode).await?;
+            total.instances_deleted += sub.instances_deleted;
+            total.executions_deleted += sub.executions_deleted;
+            total.events_deleted += sub.events_deleted;
+            total.queue_messages_deleted += sub.queue_messages_deleted;
+        }
+
+        Ok(total)
+    }
+
+    async fn prune_executions(
+        &self,
+        instance_id: &str,
+        options: PruneOptions,
+    ) -> Result<PruneResult, ProviderError> {
+        self.prune_executions_inner(instance_id, &options, false)
+            .await
+    }
+
+    async fn prune_executions_bulk(
+        &self,
+        filter: InstanceFilter,
+        options: PruneOptions,
+    ) -> Result<PruneResult, ProviderError> {
+        let instance_ids = self
+            .select_bulk_instance_ids("prune_executions_bulk", false, &filter)
+            .await?;
+
+        let mut total = PruneResult::default();
+        for inst_id in &instance_ids {
+            let sub = self.prune_executions_inner(inst_id, &options, true).await?;
+            total.instances_processed += sub.instances_processed;
+            total.executions_deleted += sub.executions_deleted;
+            total.events_deleted += sub.events_deleted;
+        }
+
+        Ok(total)
+    }
+}
+
+impl<P: PoolResolver> MysqlProvider<P> {
+    async fn delete_instances(
+        &self,
+        ids: &[String],
+        mode: DeleteMode<'_>,
+    ) -> Result<DeleteInstanceResult, ProviderError> {
         if ids.is_empty() {
             return Ok(DeleteInstanceResult::default());
         }
@@ -618,7 +734,7 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
                 for chunk in sorted_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
                     let placeholders = vec!["?"; chunk.len()].join(", ");
                     let check_sql = format!(
-                        "SELECT i.instance_id, e.status \
+                        "SELECT i.instance_id, e.status, i.parent_instance_id, e.completed_at \
                          FROM {} i \
                          LEFT JOIN {} e ON i.instance_id = e.instance_id AND i.current_execution_id = e.execution_id \
                          WHERE i.instance_id IN ({placeholders}) \
@@ -634,21 +750,27 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
                         .await
                         .map_err(TxError::BeforeCommit)?;
 
-                    if !force {
-                        for row in &found_rows {
-                            let status: Option<String> =
-                                row.try_get("status").map_err(TxError::BeforeCommit)?;
-                            if status.as_deref() == Some("Running") {
-                                let inst_id: String = row
-                                    .try_get("instance_id")
-                                    .map_err(TxError::BeforeCommit)?;
+                    if matches!(mode, DeleteMode::Bulk { .. }) && found_rows.len() != chunk.len() {
+                        tx.rollback().await.map_err(TxError::BeforeCommit)?;
+                        return Ok(DeleteInstanceResult::default());
+                    }
+                    for row in &found_rows {
+                        let allowed = mode.allows(
+                            row.try_get("instance_id").map_err(TxError::BeforeCommit)?,
+                            row.try_get("status").map_err(TxError::BeforeCommit)?,
+                            row.try_get("parent_instance_id").map_err(TxError::BeforeCommit)?,
+                            row.try_get("completed_at").map_err(TxError::BeforeCommit)?,
+                            id_set,
+                        );
+                        match allowed {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                tx.rollback().await.map_err(TxError::BeforeCommit)?;
+                                return Ok(DeleteInstanceResult::default());
+                            }
+                            Err(error) => {
                                 let _ = tx.rollback().await;
-                                return Err(TxError::Provider(ProviderError::permanent(
-                                    "delete_instances_atomic",
-                                    format!(
-                                        "Instance {inst_id} is still running. Use force=true to delete anyway, or cancel first."
-                                    ),
-                                )));
+                                return Err(TxError::Provider(error));
                             }
                         }
                     }
@@ -677,6 +799,10 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
                         let child_id: String =
                             row.try_get("instance_id").map_err(TxError::BeforeCommit)?;
                         if !id_set.contains(child_id.as_str()) {
+                            if matches!(mode, DeleteMode::Bulk { .. }) {
+                                tx.rollback().await.map_err(TxError::BeforeCommit)?;
+                                return Ok(DeleteInstanceResult::default());
+                            }
                             let parent_id: String = row
                                 .try_get("parent_instance_id")
                                 .map_err(TxError::BeforeCommit)?;
@@ -737,55 +863,5 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
             }
         })
         .await
-    }
-
-    async fn delete_instance_bulk(
-        &self,
-        filter: InstanceFilter,
-    ) -> Result<DeleteInstanceResult, ProviderError> {
-        let roots = self
-            .select_bulk_instance_ids("delete_instance_bulk", true, &filter)
-            .await?;
-
-        let mut total = DeleteInstanceResult::default();
-        for root_id in &roots {
-            let tree = self.get_instance_tree(root_id).await?;
-            let sub = self.delete_instances_atomic(&tree.all_ids, true).await?;
-            total.instances_deleted += sub.instances_deleted;
-            total.executions_deleted += sub.executions_deleted;
-            total.events_deleted += sub.events_deleted;
-            total.queue_messages_deleted += sub.queue_messages_deleted;
-        }
-
-        Ok(total)
-    }
-
-    async fn prune_executions(
-        &self,
-        instance_id: &str,
-        options: PruneOptions,
-    ) -> Result<PruneResult, ProviderError> {
-        self.prune_executions_inner(instance_id, &options, false)
-            .await
-    }
-
-    async fn prune_executions_bulk(
-        &self,
-        filter: InstanceFilter,
-        options: PruneOptions,
-    ) -> Result<PruneResult, ProviderError> {
-        let instance_ids = self
-            .select_bulk_instance_ids("prune_executions_bulk", false, &filter)
-            .await?;
-
-        let mut total = PruneResult::default();
-        for inst_id in &instance_ids {
-            let sub = self.prune_executions_inner(inst_id, &options, true).await?;
-            total.instances_processed += sub.instances_processed;
-            total.executions_deleted += sub.executions_deleted;
-            total.events_deleted += sub.events_deleted;
-        }
-
-        Ok(total)
     }
 }

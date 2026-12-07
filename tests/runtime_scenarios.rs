@@ -445,6 +445,123 @@ async fn claim_start(provider: &dyn Provider, instance: &str) -> String {
         .1
 }
 
+async fn retention_preserves_active_work(provider: Arc<dyn Provider>) {
+    use duroxide::{ClientError, InstanceFilter};
+
+    let client = Client::new(provider.clone());
+    let continuation = WorkItem::ContinueAsNew {
+        instance: "roll".into(),
+        orchestration: "Test".into(),
+        input: "next".into(),
+        version: None,
+        parent_instance: None,
+        parent_id: None,
+        parent_execution_id: None,
+        carry_forward_events: vec![],
+        initial_custom_status: None,
+    };
+    // Pause at committed turn boundaries. Put the continuation on the queue last
+    // so the fixture cannot claim it while setting up the other instances.
+    for (id, parent, status) in [
+        ("parent", None, "Completed"),
+        ("child", Some("parent"), "Running"),
+        ("done", None, "Failed"),
+        ("done-child", Some("done"), "Completed"),
+        ("roll", None, "ContinuedAsNew"),
+    ] {
+        let token = claim_start(&*provider, id).await;
+        let messages = if id == "roll" {
+            vec![continuation.clone()]
+        } else {
+            vec![]
+        };
+        provider
+            .ack_orchestration_item(
+                &token,
+                1,
+                vec![],
+                vec![],
+                messages,
+                ExecutionMetadata {
+                    orchestration_name: Some("Test".into()),
+                    parent_instance_id: parent.map(str::to_owned),
+                    status: Some(status.into()),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+    }
+    client.raise_event("roll", "signal", "after").await.unwrap();
+
+    for id in ["roll", "parent"] {
+        assert!(matches!(
+            client.delete_instance(id, false).await,
+            Err(ClientError::InstanceStillRunning { .. })
+        ));
+    }
+    let removed = client
+        .delete_instance_bulk(InstanceFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(removed.instances_deleted, 2);
+    assert_eq!(removed.executions_deleted, 2);
+    assert_eq!(removed.queue_messages_deleted, 0);
+    let mut remaining = client.list_all_instances().await.unwrap();
+    remaining.sort();
+    assert_eq!(remaining, ["child", "parent", "roll"]);
+    assert_eq!(
+        client.get_instance_info("child").await.unwrap().status,
+        "Running"
+    );
+
+    let (turn, _, _) = provider
+        .fetch_orchestration_item(Duration::from_secs(30), Duration::ZERO, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        turn.messages,
+        vec![
+            continuation,
+            WorkItem::ExternalRaised {
+                instance: "roll".into(),
+                name: "signal".into(),
+                data: "after".into(),
+            }
+        ]
+    );
+    let forced = client.delete_instance("roll", true).await.unwrap();
+    assert_eq!(
+        (forced.instances_deleted, forced.queue_messages_deleted),
+        (1, 2)
+    );
+    assert_eq!(
+        client
+            .delete_instance("parent", true)
+            .await
+            .unwrap()
+            .instances_deleted,
+        2
+    );
+}
+
+#[tokio::test]
+async fn retention_preserves_continuations_and_active_descendants() {
+    let Some(factory) = IsolatedMysqlTestFactory::new_or_skip().await else {
+        return;
+    };
+    retention_preserves_active_work(factory.create_provider().await).await;
+    factory.finish().await;
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn memory_retention_preserves_continuations_and_active_descendants() {
+    retention_preserves_active_work(Arc::new(duroxide_mysql_tidb::MemoryProvider::new())).await;
+}
+
 #[tokio::test]
 async fn fanout_rolls_back_late_duplicate_then_commits_in_order_across_batches() {
     let Some(factory) = IsolatedMysqlTestFactory::new_or_skip().await else {

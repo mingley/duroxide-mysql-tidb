@@ -17,6 +17,7 @@ use duroxide::providers::{
 use duroxide::{Event, EventKind, SystemStats};
 use tracing::{debug, warn};
 
+use crate::admin::DeleteMode;
 use crate::id::{next_seq_id, now_millis, offset_millis, timestamp_after};
 use crate::provider::MysqlProvider;
 
@@ -360,7 +361,7 @@ impl MemoryProvider {
     fn delete_instances_atomic_locked(
         state: &mut MemoryState,
         ids: &[String],
-        force: bool,
+        mode: DeleteMode<'_>,
     ) -> Result<DeleteInstanceResult, ProviderError> {
         if ids.is_empty() {
             return Ok(DeleteInstanceResult::default());
@@ -371,23 +372,25 @@ impl MemoryProvider {
         sorted_ids.dedup();
         let id_set: HashSet<&str> = sorted_ids.iter().map(String::as_str).collect();
 
-        if !force {
-            for id in &sorted_ids {
-                if let Some(inst) = state.instances.get(id.as_str()) {
-                    let status = state
-                        .executions
-                        .get(id.as_str())
-                        .and_then(|em| em.get(&inst.current_execution_id))
-                        .map(|e| e.status.as_str());
-                    if status == Some("Running") {
-                        return Err(ProviderError::permanent(
-                            "delete_instances_atomic",
-                            format!(
-                                "Instance {id} is still running. Use force=true to delete anyway, or cancel first."
-                            ),
-                        ));
-                    }
+        for id in &sorted_ids {
+            let Some(inst) = state.instances.get(id) else {
+                if matches!(mode, DeleteMode::Bulk { .. }) {
+                    return Ok(DeleteInstanceResult::default());
                 }
+                continue;
+            };
+            let execution = state
+                .executions
+                .get(id)
+                .and_then(|e| e.get(&inst.current_execution_id));
+            if !mode.allows(
+                id,
+                execution.map(|e| e.status.as_str()),
+                inst.parent_instance_id.as_deref(),
+                execution.and_then(|e| e.completed_at),
+                &id_set,
+            )? {
+                return Ok(DeleteInstanceResult::default());
             }
         }
 
@@ -396,6 +399,9 @@ impl MemoryProvider {
                 && id_set.contains(parent_id.as_str())
                 && !id_set.contains(inst.instance_id.as_str())
             {
+                if matches!(mode, DeleteMode::Bulk { .. }) {
+                    return Ok(DeleteInstanceResult::default());
+                }
                 return Err(ProviderError::permanent(
                     "delete_instances_atomic",
                     format!(
@@ -1826,7 +1832,7 @@ impl ProviderAdmin for MemoryProvider {
         force: bool,
     ) -> Result<DeleteInstanceResult, ProviderError> {
         let mut state = self.lock_state();
-        Self::delete_instances_atomic_locked(&mut state, ids, force)
+        Self::delete_instances_atomic_locked(&mut state, ids, DeleteMode::from_force(force))
     }
 
     async fn delete_instance_bulk(
@@ -1865,10 +1871,7 @@ impl ProviderAdmin for MemoryProvider {
                     else {
                         return false;
                     };
-                    if !matches!(
-                        exec.status.as_str(),
-                        "Completed" | "Failed" | "ContinuedAsNew"
-                    ) {
+                    if !matches!(exec.status.as_str(), "Completed" | "Failed") {
                         return false;
                     }
                     if let Some(cb) = filter.completed_before {
@@ -1895,7 +1898,12 @@ impl ProviderAdmin for MemoryProvider {
         let mut total = DeleteInstanceResult::default();
         for root_id in &roots {
             let tree = self.get_instance_tree(root_id).await?;
-            let sub = self.delete_instances_atomic(&tree.all_ids, true).await?;
+            let mode = DeleteMode::Bulk {
+                root: root_id,
+                completed_before: filter.completed_before,
+            };
+            let sub =
+                Self::delete_instances_atomic_locked(&mut self.lock_state(), &tree.all_ids, mode)?;
             total.instances_deleted += sub.instances_deleted;
             total.executions_deleted += sub.executions_deleted;
             total.events_deleted += sub.events_deleted;
