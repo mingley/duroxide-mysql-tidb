@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Require `serde_json` 1.0.157 or later. Update the project lockfile to `url` 2.5.9 and replace the yanked Serde 1.0.229 packages with 1.0.230.
+
 ## [0.2.2] - 2026-12-09
 
 ### Fixed

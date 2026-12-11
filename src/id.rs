@@ -2,7 +2,7 @@
 //!
 //! Produces positive `i64` identifiers compatible with standard `BIGINT NOT NULL` primary keys
 //! without relying on database `AUTO_INCREMENT` sequences. Each process initializes a random
-//! 13-bit node identifier so concurrent workers across pods do not collide on queue primary keys.
+//! 13-bit node identifier to reduce the chance of queue primary-key collisions between processes.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -74,7 +74,7 @@ fn compose_seq_id(slot: i64, node_id: i64) -> i64 {
 /// - Upper 41 bits: milliseconds since 2025-01-01 UTC (~69.7 years of range)
 /// - Middle 9 bits: monotonic intra-millisecond sequence counter (512 IDs/ms per process before
 ///   borrowing the next millisecond slot)
-/// - Lower 13 bits: random per-process node identifier to prevent cross-pod primary-key collisions
+/// - Lower 13 bits: random per-process node identifier
 pub(crate) fn next_seq_id() -> i64 {
     let raw_millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
