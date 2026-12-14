@@ -12,7 +12,7 @@ Built from the ground up to work identically on standalone MySQL 8.0+ servers, M
 - **No `FOR UPDATE SKIP LOCKED` required** — queue polling reads a bounded candidate window and claims items with compare-and-set updates, staying compatible with SQL proxies and strict query validators.
 - **Strict-DDL schema (`sql/0001_init.sql`)** — no `AUTO_INCREMENT`, `FOREIGN KEY`s, `CHECK` constraints, generated columns, or secondary `UNIQUE` indexes:
   - `BIGINT` sequence IDs increase monotonically within each process. Each ID combines a millisecond timestamp, a sequence counter, and a random 13-bit process identifier. Worker polls sort eligible candidates by `visible_at`, then by ID.
-  - Binary UTF-8 collation (`utf8mb4_bin`) guarantees exact, case-sensitive matching for instance IDs, KV keys, session IDs, and tags across both MySQL and TiDB.
+  - Text identifiers use the case-sensitive `utf8mb4_bin` collation. In MySQL 8, this collation treats trailing ASCII spaces as insignificant in comparisons. For portable KV keys, avoid distinguishing keys solely by trailing spaces.
   - All composite primary keys and secondary indexes stay under InnoDB's 3072-byte prefix ceiling.
 - **Lease lock ordering** — every orchestration mutation acquires locks in a fixed order (`instance_locks` → `orchestrator_queue` → `instances`/`executions`/`history`/`kv_*` → `worker_queue`), and worker session mutations lock `sessions` before `worker_queue`.
 - **Flexible schema lifecycle** — auto-migrates on startup by default (`CREATE TABLE IF NOT EXISTS`), or disables runtime DDL (`auto_migrate(false)`) when schemas are managed by external migration pipelines.
