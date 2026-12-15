@@ -22,10 +22,13 @@ Built from the ground up to work identically on standalone MySQL 8.0+ servers, M
 
 ## Installation
 
+The provider requires Rust 1.94 or later.
+
 ```toml
 [dependencies]
 duroxide = "0.2.1"
 duroxide-mysql-tidb = "0.2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 For Duroxide 0.1.32, use `duroxide-mysql-tidb = "0.1"` (0.1.2).
@@ -43,6 +46,8 @@ For Duroxide 0.1.32, use `duroxide-mysql-tidb = "0.1"` (0.1.2).
 ## Quick Start
 
 From a checkout, set `DATABASE_URL` to a MySQL or TiDB **test database** and run `cargo run --example basic`. The [example](examples/basic.rs) creates tables with the `example_` prefix, runs a greeting orchestration and prints `Hello, Duroxide!`. It uses a new instance ID on each run.
+
+The standalone example below uses the connection URL in the code and the fixed instance ID `order-42`. Use a fresh instance ID when repeating it against the same test database.
 
 ```rust
 use std::sync::Arc;

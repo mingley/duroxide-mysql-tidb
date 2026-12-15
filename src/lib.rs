@@ -13,7 +13,7 @@
 //!   followed by compare-and-set updates, compatible with strict SQL proxies and validators.
 //! - **No `AUTO_INCREMENT`, `FOREIGN KEY`, `CHECK`, or secondary `UNIQUE` constraints** —
 //!   uses monotonic 64-bit `BIGINT` sequence IDs, primary-key-only uniqueness, and
-//!   `utf8mb4_bin` collation for exact case-sensitive identifier matching.
+//!   `utf8mb4_bin` collation for case-sensitive identifier matching.
 //! - **External migration friendly** — supports automatic `CREATE TABLE IF NOT EXISTS` at
 //!   startup (`auto_migrate(true)`, default) or pre-provisioned schemas (`auto_migrate(false)`)
 //!   using [`schema_ddl`] / `sql/0001_init.sql`.
