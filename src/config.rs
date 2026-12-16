@@ -1,5 +1,6 @@
 //! Connection pool, schema, and runtime tuning configuration for [`crate::MysqlProvider`].
 
+use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ pub(crate) fn candidate_batch_size(size: u32) -> u32 {
 /// Configuration for constructing a [`crate::MysqlProvider`].
 ///
 /// Works identically against MySQL 8.0+ and TiDB endpoints.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MysqlProviderConfig {
     pub(crate) connect_options: MySqlConnectOptions,
     pub(crate) max_connections: u32,
@@ -33,6 +34,23 @@ pub struct MysqlProviderConfig {
     pub(crate) auto_migrate: bool,
     pub(crate) set_read_committed: bool,
     pub(crate) candidate_batch_size: u32,
+}
+
+impl fmt::Debug for MysqlProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Connection options may contain credentials. Only log tuning parameters.
+        f.debug_struct("MysqlProviderConfig")
+            .field("max_connections", &self.max_connections)
+            .field("min_connections", &self.min_connections)
+            .field("acquire_timeout", &self.acquire_timeout)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("max_lifetime", &self.max_lifetime)
+            .field("test_before_acquire", &self.test_before_acquire)
+            .field("auto_migrate", &self.auto_migrate)
+            .field("set_read_committed", &self.set_read_committed)
+            .field("candidate_batch_size", &self.candidate_batch_size)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MysqlProviderConfig {
@@ -156,5 +174,22 @@ impl MysqlProviderConfig {
     #[must_use]
     pub fn get_table_prefix(&self) -> &str {
         &self.table_prefix
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_omits_connection_details() -> Result<(), InitError> {
+        let config = MysqlProviderConfig::from_url("mysql://demo:secret@private.example/test")?;
+        for output in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(output.contains("max_connections"));
+            assert!(!output.contains("secret"));
+            assert!(!output.contains("private.example"));
+            assert!(!output.contains("connect_options"));
+        }
+        Ok(())
     }
 }

@@ -5,6 +5,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -124,7 +125,7 @@ struct MemoryState {
 ///
 /// ```toml
 /// [dev-dependencies]
-/// duroxide-mysql-tidb = { version = "0.1", default-features = false, features = ["memory"] }
+/// duroxide-mysql-tidb = { version = "0.2", default-features = false, features = ["memory"] }
 /// ```
 ///
 /// # Example
@@ -165,9 +166,16 @@ struct MemoryState {
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct MemoryProvider {
     state: Arc<Mutex<MemoryState>>,
+}
+
+impl fmt::Debug for MemoryProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never lock or dump shared workflow state for diagnostics.
+        f.debug_struct("MemoryProvider").finish_non_exhaustive()
+    }
 }
 
 impl MemoryProvider {
@@ -1998,6 +2006,21 @@ mod tests {
         assert!(provider.as_management_capability().is_some());
         assert!(provider.read("missing").await?.is_empty());
         assert!(provider.get_instance_stats("missing").await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn debug_omits_workflow_state() -> Result<(), Box<dyn std::error::Error>> {
+        let provider = MemoryProvider::new();
+        let client = duroxide::Client::new(Arc::new(provider.clone()));
+        client
+            .raise_event("future", "signal", "private-payload")
+            .await?;
+        for output in [format!("{provider:?}"), format!("{provider:#?}")] {
+            assert!(output.contains("MemoryProvider"));
+            assert!(!output.contains("private-payload"));
+            assert!(!output.contains("MemoryState"));
+        }
         Ok(())
     }
 

@@ -1,10 +1,10 @@
 //! [`duroxide::providers::ProviderAdmin`] management, deletion, and pruning operations.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use duroxide::Event;
 use duroxide::providers::{
-    DeleteInstanceResult, ExecutionInfo, InstanceFilter, InstanceInfo, ProviderAdmin,
+    DeleteInstanceResult, ExecutionInfo, InstanceFilter, InstanceInfo, InstanceTree, ProviderAdmin,
     ProviderError, PruneOptions, PruneResult, QueueDepths, SystemMetrics,
 };
 use sqlx::Row;
@@ -604,6 +604,67 @@ impl<P: PoolResolver> ProviderAdmin for MysqlProvider<P> {
             }
         })
         .await
+    }
+
+    async fn get_instance_tree(&self, instance_id: &str) -> Result<InstanceTree, ProviderError> {
+        let mut children: HashMap<String, Vec<String>> = HashMap::new();
+        let mut seen = HashSet::from([instance_id.to_owned()]);
+        let mut level = vec![instance_id.to_owned()];
+        while !level.is_empty() {
+            let mut next = Vec::new();
+            for parents in level.chunks(MAX_IN_CLAUSE_ITEMS) {
+                if let [parent] = parents {
+                    let mut ids = self.list_children(parent).await?;
+                    ids.retain(|id| seen.insert(id.clone()));
+                    next.extend(ids.iter().cloned());
+                    children.insert(parent.clone(), ids);
+                    continue;
+                }
+
+                // Use the stored parent ID as the map key even when the DB
+                // collation matches a child reference with trailing spaces.
+                let placeholders = vec!["?"; parents.len()].join(", ");
+                let sql = format!(
+                    "SELECT p.instance_id, c.instance_id FROM {0} p \
+                     JOIN {0} c ON c.parent_instance_id = p.instance_id \
+                     WHERE p.instance_id IN ({placeholders}) ORDER BY c.seq_id ASC",
+                    self.tables.instances
+                );
+                let rows: Vec<(String, String)> = self
+                    .run_read("get_instance_tree", |pool| {
+                        let sql = sql.clone();
+                        async move {
+                            let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
+                            for parent in parents {
+                                query = query.bind(parent);
+                            }
+                            query.fetch_all(&pool).await
+                        }
+                    })
+                    .await?;
+                for (parent, child) in rows {
+                    if seen.insert(child.clone()) {
+                        next.push(child.clone());
+                        children.entry(parent).or_default().push(child);
+                    }
+                }
+            }
+            level = next;
+        }
+
+        // Match ProviderAdmin's depth-first stack order despite reading by level.
+        let mut all_ids = Vec::with_capacity(seen.len());
+        let mut stack = vec![instance_id.to_owned()];
+        while let Some(id) = stack.pop() {
+            if let Some(ids) = children.remove(&id) {
+                stack.extend(ids);
+            }
+            all_ids.push(id);
+        }
+        Ok(InstanceTree {
+            root_id: instance_id.to_owned(),
+            all_ids,
+        })
     }
 
     async fn get_parent_id(&self, instance_id: &str) -> Result<Option<String>, ProviderError> {

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use duroxide::providers::{
@@ -121,6 +122,7 @@ pub struct MysqlProvider<P = MySqlPool> {
     pub(crate) pool: P,
     pub(crate) tables: SchemaNames,
     pub(crate) candidate_batch_size: u32,
+    orchestration_cursor: Arc<AtomicI64>,
 }
 
 impl MysqlProvider<MySqlPool> {
@@ -303,6 +305,7 @@ impl<P: PoolResolver> MysqlProvider<P> {
             pool: resolver,
             tables,
             candidate_batch_size,
+            orchestration_cursor: Arc::new(AtomicI64::new(0)),
         })
     }
 
@@ -1454,8 +1457,11 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
 
         let batch_limit = self.candidate_batch_size;
 
-        // Fetch distinct candidate instances ordered by their earliest visible message id.
-        let candidates: Vec<String> = if let Some(range) = version_range {
+        // A full window of events for instances that haven't started must not
+        // hide runnable work forever. Rotate by each instance's oldest visible
+        // message, wrapping within the same query so earlier starts stay visible.
+        let cursor = self.orchestration_cursor.load(Ordering::Relaxed);
+        let candidates: Vec<(String, i64)> = if let Some(range) = version_range {
             let sql = format!(
                 "SELECT q.instance_id, MIN(q.id) AS min_id \
                  FROM {} q \
@@ -1470,7 +1476,7 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
                        AND (CAST(e.duroxide_version_major AS UNSIGNED), CAST(e.duroxide_version_minor AS UNSIGNED), CAST(e.duroxide_version_patch AS UNSIGNED)) <= (?, ?, ?)) \
                    ) \
                  GROUP BY q.instance_id \
-                 ORDER BY min_id ASC \
+                 ORDER BY (MIN(q.id) <= ?) ASC, min_id ASC \
                  LIMIT ?",
                 self.tables.orchestrator_queue,
                 self.tables.instance_locks,
@@ -1481,7 +1487,7 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
                 let sql = sql.clone();
                 async move {
                     let now_ms = now_millis();
-                    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                    sqlx::query_as(sqlx::AssertSqlSafe(sql))
                         .bind(now_ms)
                         .bind(now_ms)
                         .bind(range.min.major)
@@ -1490,6 +1496,7 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
                         .bind(range.max.major)
                         .bind(range.max.minor)
                         .bind(range.max.patch)
+                        .bind(cursor)
                         .bind(batch_limit)
                         .fetch_all(&pool)
                         .await
@@ -1504,7 +1511,7 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
                  WHERE q.visible_at <= ? \
                    AND (il.instance_id IS NULL OR il.locked_until <= ?) \
                  GROUP BY q.instance_id \
-                 ORDER BY min_id ASC \
+                 ORDER BY (MIN(q.id) <= ?) ASC, min_id ASC \
                  LIMIT ?",
                 self.tables.orchestrator_queue, self.tables.instance_locks
             );
@@ -1512,9 +1519,10 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
                 let sql = sql.clone();
                 async move {
                     let now_ms = now_millis();
-                    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                    sqlx::query_as(sqlx::AssertSqlSafe(sql))
                         .bind(now_ms)
                         .bind(now_ms)
+                        .bind(cursor)
                         .bind(batch_limit)
                         .fetch_all(&pool)
                         .await
@@ -1523,16 +1531,33 @@ impl<P: PoolResolver> Provider for MysqlProvider<P> {
             .await?
         };
 
-        for candidate in candidates {
-            if let Some(claimed) = self
+        let full = candidates.len() == batch_limit as usize;
+        let mut next = 0;
+        let mut result = None;
+        for (candidate, min_id) in candidates {
+            result = self
                 .try_claim_orchestration_instance(&candidate, lock_timeout, version_range)
-                .await?
-            {
-                return Ok(Some(claimed));
+                .await?;
+            if result.is_some() {
+                break;
             }
+            next = min_id;
         }
 
-        Ok(None)
+        // Resume oldest-first after a claim or a short page. The cursor is
+        // only a scheduling hint. A stale poll must not undo another's progress.
+        if !full || result.is_some() {
+            next = 0;
+        }
+        if next != cursor {
+            let _ = self.orchestration_cursor.compare_exchange(
+                cursor,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+        Ok(result)
     }
 
     async fn ack_orchestration_item(

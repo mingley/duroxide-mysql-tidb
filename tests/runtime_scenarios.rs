@@ -685,6 +685,129 @@ async fn fanout_rolls_back_late_duplicate_then_commits_in_order_across_batches()
 }
 
 #[tokio::test]
+async fn buffered_events_do_not_starve_later_starts() {
+    let filter = DispatcherCapabilityFilter::default_for_current_build();
+    for capability in [None, Some(&filter)] {
+        let Some(factory) = common::SharedMysqlTestFactory::new_or_skip().await else {
+            return;
+        };
+        let store = factory.mysql_provider().clone();
+        let provider = store.with_candidate_batch_size(1);
+        let client = Client::new(Arc::new(provider.clone()));
+        let timeout = Duration::from_secs(30);
+        for id in ["early", "later"] {
+            client.raise_event(id, "signal", id).await.unwrap();
+        }
+        client
+            .start_orchestration("ready", "Independent", "")
+            .await
+            .unwrap();
+
+        // Each poll tries at most one instance. Clones share scan progress.
+        for _ in 0..2 {
+            let poll = provider
+                .clone()
+                .fetch_orchestration_item(timeout, Duration::ZERO, capability)
+                .await
+                .unwrap();
+            assert!(poll.is_none());
+        }
+        for id in ["ready", "early", "later"] {
+            if id != "ready" {
+                client.start_orchestration(id, "Test", "").await.unwrap();
+            }
+            let (item, token, attempts) = provider
+                .fetch_orchestration_item(timeout, Duration::ZERO, capability)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(item.instance, id);
+            assert_eq!(attempts, 1);
+            let events: Vec<_> = item
+                .messages
+                .iter()
+                .filter_map(|msg| match msg {
+                    WorkItem::ExternalRaised { data, .. } => Some(data.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if id == "ready" {
+                assert!(events.is_empty());
+            } else {
+                assert_eq!(events, [id]);
+            }
+            provider
+                .ack_orchestration_item(
+                    &token,
+                    1,
+                    vec![],
+                    vec![],
+                    vec![],
+                    ExecutionMetadata::default(),
+                    vec![],
+                )
+                .await
+                .unwrap();
+        }
+        factory.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn instance_tree_batches_wide_levels_in_depth_first_order() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let Some(factory) = common::SharedMysqlTestFactory::new_or_skip().await else {
+        return;
+    };
+    let store = factory.mysql_provider();
+    let mut rows = vec![("root".to_owned(), None)];
+    for i in 0..501 {
+        rows.push((format!("child-{i}"), Some("root")));
+    }
+    rows.push(("first".into(), Some("child-0")));
+    rows.push(("last".into(), Some("child-500")));
+    let mut insert = sqlx::QueryBuilder::new(format!(
+        "INSERT INTO `{}instances` (instance_id, parent_instance_id, orchestration_name, created_at, updated_at, seq_id) ",
+        store.table_prefix()
+    ));
+    insert.push_values(rows.iter().enumerate(), |mut row, (i, (id, parent))| {
+        row.push_bind(id)
+            .push_bind(*parent)
+            .push_bind("Tree")
+            .push_bind(0_i64)
+            .push_bind(0_i64)
+            .push_bind(i as i64);
+    });
+    insert.build().execute(store.pool()).await.unwrap();
+
+    // Each run_read resolves the pool once in the absence of retries.
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = reads.clone();
+    let pool = store.pool().clone();
+    let provider = MysqlProvider::from_pool_fn(
+        move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, String>(pool.clone())
+        },
+        store.table_prefix(),
+        false,
+    )
+    .await
+    .unwrap();
+    let client = Client::new(Arc::new(provider));
+    let tree = client.get_instance_tree("root").await.unwrap();
+    assert_eq!(reads.load(Ordering::Relaxed), 4); // root + two chunks + leaves
+    assert_eq!(tree.root_id, "root");
+    assert_eq!(tree.size(), rows.len());
+    let mut expected = vec![String::from("root"), "child-500".into(), "last".into()];
+    expected.extend((0..500).rev().map(|i| format!("child-{i}")));
+    expected.push("first".into());
+    assert_eq!(tree.all_ids, expected);
+    factory.finish().await;
+}
+
+#[tokio::test]
 async fn capability_filter_distinguishes_large_version_components() {
     let Some(factory) = IsolatedMysqlTestFactory::new_or_skip().await else {
         return;
