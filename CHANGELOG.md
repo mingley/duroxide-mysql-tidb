@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-15
+
 ### Fixed
 - Let orchestration polls advance past buffered events for instances that have not started. This keeps unrelated workflows runnable even when those events fill the candidate window.
 - Point the `MemoryProvider` example at the 0.2 provider series.
